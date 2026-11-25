@@ -314,6 +314,275 @@ class RadarAppTests(unittest.TestCase):
             self.assertEqual(page.evaluate("window.connectionAttempts"), [])
             browser.close()
 
+    def test_ppi_rotation_buttons_step_repeat_stop_and_persist(self):
+        with sync_playwright() as playwright:
+            browser = self._new_browser(playwright)
+            page = browser.new_page()
+            page.goto((Path(__file__).resolve().parents[1] / 'radar_app.html').as_uri())
+            cw = page.get_by_role('button', name='顺时针 1°', exact=True)
+            ccw = page.get_by_role('button', name='逆时针 1°', exact=True)
+            degrees = page.get_by_label('画面旋转角度', exact=True)
+            self.assertEqual(cw.count(), 1, 'PPI 要有独立的顺时针微调按钮')
+            self.assertEqual(ccw.count(), 1)
+            page.clock.install()
+            page.evaluate("""() => {
+                window.sentRotationMessages = [];
+                ws = {readyState: WebSocket.OPEN, send: message => sentRotationMessages.push(message)};
+            }""")
+            cw.click()
+            self.assertEqual(float(degrees.input_value()), 1)
+            page.get_by_role('button', name='逆时针 10°', exact=True).click()
+            self.assertEqual(float(degrees.input_value()), -9)
+            page.get_by_role('button', name='顺时针 10°', exact=True).click()
+            self.assertEqual(float(degrees.input_value()), 1)
+
+            cw.hover()
+            page.mouse.down()
+            self.assertEqual(float(degrees.input_value()), 2)
+            page.clock.run_for(600)
+            held = float(degrees.input_value())
+            self.assertGreater(held, 2)
+            page.mouse.up()
+            page.clock.run_for(500)
+            self.assertEqual(float(degrees.input_value()), held)
+
+            ccw.hover()
+            page.mouse.down()
+            page.clock.run_for(500)
+            stopped = float(degrees.input_value())
+            self.assertLess(stopped, held - 1)
+            page.evaluate("window.dispatchEvent(new Event('blur'))")
+            page.clock.run_for(500)
+            page.mouse.up()
+            self.assertEqual(float(degrees.input_value()), stopped)
+            self.assertEqual(page.evaluate('sentRotationMessages'), [])
+
+            degrees.fill('179.5')
+            degrees.press('Enter')
+            cw.click()
+            self.assertEqual(float(degrees.input_value()), -179.5)
+            page.reload()
+            self.assertEqual(float(degrees.input_value()), -179.5)
+            page.get_by_role('button', name='画面旋转归零').click()
+            page.reload()
+            self.assertEqual(float(degrees.input_value()), 0)
+            browser.close()
+
+    def test_ppi_rotation_redraws_cached_point_and_tlv2_on_same_side(self):
+        with sync_playwright() as playwright:
+            browser = self._new_browser(playwright)
+            page = browser.new_page()
+            page.goto((Path(__file__).resolve().parents[1] / 'radar_app.html').as_uri())
+            page.select_option('#ppiDisplayRangeSelect', '15')
+            page.evaluate("""() => {
+                const profile = [90, 120, 180, 500, 140];
+                window.rotationFrame = {frame_num:1, points:[], range_profile:profile,
+                    range_profile_bin_size_m:1, gimbal_scan:{enabled:true, mode:'qd4310',
+                      live_registration:{state:'provisional'}, points:[{x:0,y:3,z:0,v:0}],
+                      intensity_ppi:{generation:'rotation',oldest_seq:1,latest_seq:1,spokes:[
+                        {seq:1,yaw_deg:0,range_profile:profile,range_profile_bin_size_m:1}]}}};
+                renderRadarFrame(rotationFrame);
+            }""")
+            point_on_right = """() => {
+                const cx = canvas.width / 2, cy = canvas.height / 2;
+                const r = canvas.width * 0.46 * 3 / 15;
+                const pixel = (x, y) => ctx.getImageData(Math.round(x), Math.round(y), 1, 1).data[1];
+                return pixel(cx + r, cy) > 100 && pixel(cx, cy - r) < 100;
+            }"""
+            degrees = page.get_by_label('画面旋转角度', exact=True)
+            self.assertEqual(degrees.count(), 1)
+            degrees.fill('90')
+            degrees.press('Enter')
+            self.assertTrue(page.evaluate(point_on_right), '当前点云不等新帧，应从正上转到右侧')
+            page.select_option('#ppiViewSelect', 'intensity')
+            self.assertTrue(page.evaluate("""() => {
+                const cx = canvas.width / 2, cy = canvas.height / 2;
+                const r = canvas.width * 0.46 + 5;
+                const rgb = (x,y) => ctx.getImageData(Math.round(x), Math.round(y), 1, 1).data;
+                return rgb(cx + r, cy)[2] > 125 && intensityPpiState.spokes[0].yaw_deg === 0;
+            }"""))
+            self.assertEqual(page.evaluate('rotationFrame.gimbal_scan.points[0].y'), 3)
+            browser.close()
+
+    def test_ppi_rotation_touch_hold_stops_on_cancel(self):
+        with sync_playwright() as playwright:
+            browser = self._new_browser(playwright)
+            page = browser.new_page(has_touch=True)
+            page.goto((Path(__file__).resolve().parents[1] / 'radar_app.html').as_uri())
+            page.clock.install()
+            ccw = page.get_by_role('button', name='逆时针 1°', exact=True)
+            degrees = page.get_by_label('画面旋转角度', exact=True)
+            ccw.tap()
+            self.assertEqual(float(degrees.input_value()), -1)
+            box = ccw.bounding_box()
+            cdp = page.context.new_cdp_session(page)
+            cdp.send('Input.dispatchTouchEvent', {'type': 'touchStart', 'touchPoints': [
+                {'x': box['x'] + box['width'] / 2, 'y': box['y'] + box['height'] / 2}]})
+            page.clock.run_for(600)
+            angle = float(degrees.input_value())
+            self.assertLess(angle, -2)
+            cdp.send('Input.dispatchTouchEvent', {'type': 'touchCancel', 'touchPoints': []})
+            page.clock.run_for(500)
+            self.assertEqual(float(degrees.input_value()), angle)
+            browser.close()
+
+    def test_registered_ppi_orientation_matches_point_cloud_at_all_four_bearings(self):
+        from scan_registration import Registration, register_points
+
+        angles = [0, 90, 180, 270]
+        points = [register_points([{'x': 0, 'y': 3, 'z': 0, 'v': 0, 'snr': 25}],
+                                  Registration('registered', yaw))[0] for yaw in angles]
+        with sync_playwright() as playwright:
+            browser = self._new_browser(playwright)
+            page = browser.new_page()
+            page.goto((Path(__file__).resolve().parents[1] / 'radar_app.html').as_uri())
+            result = page.evaluate("""([angles, points]) => {
+                const selector = document.getElementById('ppiViewSelect');
+                const radius = Math.min(canvas.width, canvas.height) * 0.46 + 5;
+                const cx = canvas.width / 2, cy = canvas.height / 2;
+                const profile = [90, 120, 180, 500, 140];
+                const labels = [];
+                const fillText = ctx.fillText;
+                ctx.fillText = function(text, ...args) {
+                    labels.push(text);
+                    return fillText.call(this, text, ...args);
+                };
+                const hasTick = (dx, dy) => ctx.getImageData(
+                    Math.round(cx + dx * radius), Math.round(cy + dy * radius), 1, 1).data[2] > 100;
+                const matches = angles.map((yaw, i) => {
+                    const frame = {frame_num: i + 1, points: [], range_profile: profile,
+                        range_profile_bin_size_m: 1, gimbal_scan: {enabled: true, mode: 'qd4310',
+                            live_registration: {state: 'provisional'}, points: [points[i]],
+                            intensity_ppi: {generation: 'orientation-' + i, oldest_seq: 1, latest_seq: 1,
+                                spokes: [{seq: 1, yaw_deg: yaw, range_profile: profile, range_profile_bin_size_m: 1}]}}};
+                    selector.value = 'points';
+                    labels.length = 0;
+                    renderRadarFrame(frame);
+                    const pointLabel = labels.join(' ');
+                    const position = mapToCanvas360(points[i].x, points[i].y);
+                    const direction = Math.hypot(position.px - cx, position.py - cy);
+                    const dx = (position.px - cx) / direction, dy = (position.py - cy) / direction;
+                    selector.value = 'intensity';
+                    labels.length = 0;
+                    intensityPpiState.lastRenderAt = -Infinity; // Isolate orientation from the 100 ms paint throttle.
+                    renderRadarFrame(frame);
+                    return {sameSide: hasTick(dx, dy), oppositeSide: hasTick(-dx, -dy),
+                        pointLabel, intensityLabel: labels.join(' '), sourceYaw: intensityPpiState.spokes[0].yaw_deg};
+                });
+                labels.length = 0;
+                renderRadarFrame({frame_num: 5, points: [], range_profile: profile,
+                    gimbal_scan: {enabled: true, mode: 'qd4310', live_registration: {state: 'provisional'},
+                        intensity_ppi: {generation: 'orientation-empty', oldest_seq: 1, latest_seq: 0, spokes: []}}});
+                const missing = labels.join(' ');
+                selector.value = 'points';
+                labels.length = 0;
+                renderRadarFrame({frame_num: 6, points: []});
+                return {matches, missing, raw: labels.join(' ')};
+            }""", [angles, points])
+            self.assertEqual([row['sameSide'] for row in result['matches']], [True] * 4)
+            self.assertFalse(any(row['oppositeSide'] for row in result['matches']))
+            self.assertEqual([row['sourceYaw'] for row in result['matches']], angles)
+            for row in result['matches']:
+                self.assertIn('上=设定前向', row['pointLabel'])
+                self.assertIn('上=设定前向', row['intensityLabel'])
+            self.assertIn('无可靠配准方位', result['missing'])
+            self.assertIn('雷达自身坐标', result['raw'])
+            self.assertNotIn('设定前向', result['raw'])
+            browser.close()
+
+    def test_ppi_display_range_zooms_point_cloud_without_replaying_frame_or_changing_cfg(self):
+        with sync_playwright() as playwright:
+            browser = self._new_browser(playwright)
+            page = browser.new_page()
+            page.goto((Path(__file__).resolve().parents[1] / 'radar_app.html').as_uri())
+            selector = page.locator('#ppiDisplayRangeSelect')
+            self.assertEqual(selector.count(), 1, 'PPI needs a display-only range selector')
+            self.assertEqual(selector.locator('option').evaluate_all('nodes => nodes.map(n => n.value)'),
+                             ['auto', '15', '30', '50', '100', '200'])
+            page.evaluate("""() => {
+                const cfg = 'cfarFovCfg -1 0 0 200';
+                document.getElementById('configEditor').value = cfg;
+                parseCfgToForm(cfg);
+                window.rangeSwitchRequests = [];
+                ws = {readyState: WebSocket.OPEN, send: value => rangeSwitchRequests.push(value)};
+                renderRadarFrame({frame_num: 12, range_profile: [],
+                    points: [{x: 3, y: 7, z: 0, v: 0.7, snr: 25},
+                             {x: 12, y: 12, z: 0, v: 0.7, snr: 25}]});
+                occupancyGrid[23] = 6;
+                window.savedTrails = pointTrails;
+                window.savedPoints = JSON.stringify(latestCalibrationRadarFrame.points);
+                window.oldPointPixel = mapToCanvas360(3, 7);
+            }""")
+            selector.select_option('15')
+            result = page.evaluate("""() => {
+                const pixel = (x, y) => {
+                    const pos = mapToCanvas360(x, y);
+                    return [...ctx.getImageData(Math.round(pos.px), Math.round(pos.py), 1, 1).data];
+                };
+                return {zoom: mapToCanvas360(3, 7).px - oldPointPixel.px,
+                    near: pixel(3, 7), outside: pixel(12, 12), cfgRange: radarRangeY,
+                    cfgInput: document.getElementById('f_fovRange').value,
+                    submittedCfg: getConfigContentForSubmit(),
+                    mapCell: occupancyGrid[23], sameTrails: pointTrails === savedTrails,
+                    sameSourcePoints: JSON.stringify(latestCalibrationRadarFrame.points) === savedPoints,
+                    requests: rangeSwitchRequests};
+            }""")
+            self.assertGreater(result['zoom'], 60)
+            self.assertGreater(max(result['near'][:3]), 100, result)
+            self.assertLess(max(result['outside'][:3]), 30, result)
+            self.assertEqual(result['cfgRange'], 200)
+            self.assertEqual(result['cfgInput'], '200')
+            self.assertEqual(result['submittedCfg'], 'cfarFovCfg -1 0 0 200')
+            self.assertEqual(result['mapCell'], 6)
+            self.assertTrue(result['sameTrails'])
+            self.assertTrue(result['sameSourcePoints'])
+            self.assertEqual(result['requests'], [])
+            selector.select_option('auto')
+            self.assertAlmostEqual(page.evaluate('mapToCanvas360(3, 7).px - oldPointPixel.px'), 0)
+            browser.close()
+
+    def test_ppi_display_range_zooms_metric_tlv2_but_keeps_uncalibrated_bins(self):
+        with sync_playwright() as playwright:
+            browser = self._new_browser(playwright)
+            page = browser.new_page()
+            page.goto((Path(__file__).resolve().parents[1] / 'radar_app.html').as_uri())
+            selector = page.locator('#ppiDisplayRangeSelect')
+            self.assertEqual(selector.count(), 1, 'PPI needs a display-only range selector')
+            page.select_option('#ppiViewSelect', 'intensity')
+            page.evaluate("""() => {
+                parseCfgToForm('cfarFovCfg -1 0 0 200');
+                ctx.fillText = new Proxy(ctx.fillText, {apply(fn, receiver, args) {
+                    if (/^(?:[0-9.]+m|[0-9]+ bin)$/.test(args[0])) window.axisLabel = args[0];
+                    return Reflect.apply(fn, receiver, args);
+                }});
+                window.testIntensityFrame = (generation, binSize) => {
+                    const profile = Array(81).fill(100);
+                    profile[12] = 900;
+                    Object.freeze(profile);
+                    renderRadarFrame({frame_num: 24, points: [], range_profile: profile,
+                        range_profile_bin_size_m: binSize, gimbal_scan: {enabled: true,
+                        intensity_ppi: {generation, oldest_seq: 1, latest_seq: 1, spokes: [
+                            {seq: 1, yaw_deg: 90, range_profile: profile, range_profile_bin_size_m: binSize}
+                        ]}}});
+                };
+                testIntensityFrame('metric-range', 1);
+                window.savedSpokes = intensityPpiState.spokes;
+                window.savedRangeProfile = rangeProfileCanvas.toDataURL();
+            }""")
+            self.assertEqual(page.evaluate('window.axisLabel'), '200.0m')
+            selector.select_option('15')
+            self.assertEqual(page.evaluate('window.axisLabel'), '15.0m')
+            self.assertTrue(page.evaluate('intensityPpiState.spokes === savedSpokes'))
+            self.assertTrue(page.evaluate('rangeProfileCanvas.toDataURL() === savedRangeProfile'))
+            self.assertEqual(page.evaluate('lastRangeProfile.length'), 81)
+            page.evaluate("testIntensityFrame('uncalibrated-range', null)")
+            self.assertEqual(page.evaluate('window.axisLabel'), '80 bin')
+            page.evaluate('window.savedUncalibratedProfile = rangeProfileCanvas.toDataURL()')
+            selector.select_option('30')
+            self.assertEqual(page.evaluate('window.axisLabel'), '80 bin')
+            self.assertTrue(page.evaluate('rangeProfileCanvas.toDataURL() === savedUncalibratedProfile'))
+            browser.close()
+
     def test_live_intensity_ppi_updates_current_radar_frame_label(self):
         with sync_playwright() as playwright:
             browser = self._new_browser(playwright)
@@ -388,6 +657,7 @@ class RadarAppTests(unittest.TestCase):
                     rejected_frames:{}}}},true);
                 return document.getElementById('ppiCoverageStatus').textContent;
             }""")
+            self.assertIn('309.00°→291.00°', text)
             self.assertIn('端点帧 9→12', text)
             self.assertIn('原始缺帧 10', text)
             self.assertIn('TLV2缺失 11', text)
@@ -419,7 +689,7 @@ class RadarAppTests(unittest.TestCase):
                         Math.round(canvas.height/2+r*Math.sin(t)),1,1).data;
                     return p[2];
                 };
-                const observed=pixel(10), missing=pixel(20);
+                const observed=pixel(350), missing=pixel(10);
                 renderIntensityPpiFrame({},true);
                 return {text,title,observed,missing,
                     unavailable:document.getElementById('ppiCoverageStatus').textContent};
@@ -452,7 +722,7 @@ class RadarAppTests(unittest.TestCase):
             }""")
             self.assertIn('最近完整圈', text)
             self.assertIn('150', text)
-            self.assertIn('353.82°→1.87°', text)
+            self.assertIn('8.05° (6.18°→358.13°)', text)
             self.assertIn('原始缺帧 0', text)
             self.assertIn('TLV2缺失 2', text)
             self.assertIn('配准拒绝 3', text)
@@ -523,13 +793,13 @@ class RadarAppTests(unittest.TestCase):
                 const width=r=>{
                     let n=0;
                     for(let x=0;x<=30;x++){
-                        const p=ctx.getImageData(Math.round(cx-x),Math.round(cy-r),1,1).data;
+                        const p=ctx.getImageData(Math.round(cx+x),Math.round(cy-r),1,1).data;
                         if(p[1]-p[0]>80)n++; else break;
                     }
                     return n;
                 };
                 return {inner:width(radius*0.25),outer:width(radius*0.75),
-                    cell:pixel(radius*0.7,1.5),gap:pixel(radius*0.7,21)};
+                    cell:pixel(radius*0.7,-1.5),gap:pixel(radius*0.7,-21)};
             }""")
             self.assertGreater(result["outer"], result["inner"] * 1.7, result)
             self.assertGreater(result["cell"], 80, result)
@@ -600,18 +870,20 @@ class RadarAppTests(unittest.TestCase):
                     gimbal_scan: {enabled: true, mode: 'qd4310', points: [],
                         live_registration: {state: 'provisional'}, intensity_ppi: {
                             generation: 'test', oldest_seq: 1, latest_seq: 1, spokes}}});
-                const green = (x) => {
-                    const data = ctx.getImageData(x - 2, 398, 5, 5).data;
+                // A registered yaw of +90° appears to the left of forward.
+                const green = (offset) => {
+                    const data = ctx.getImageData(canvas.width / 2 - offset - 2,
+                        canvas.height / 2 - 2, 5, 5).data;
                     let sum = 0;
                     for (let i = 1; i < data.length; i += 4) sum += data[i];
                     return sum;
                 };
                 renderRadarFrame(frame([]));
-                const nearBefore = green(420), farBefore = green(689);
+                const nearBefore = green(20), farBefore = green(289);
                 renderRadarFrame(frame([{seq: 1, yaw_deg: 90,
                     range_profile: profile, range_profile_bin_size_m: 0.05}]));
-                return {nearGain: green(420) - nearBefore,
-                    farGain: green(689) - farBefore};
+                return {nearGain: green(20) - nearBefore,
+                    farGain: green(289) - farBefore};
             }""")
             self.assertLess(abs(result["nearGain"]), 50, result)
             self.assertGreater(result["farGain"], 50, result)
@@ -638,7 +910,8 @@ class RadarAppTests(unittest.TestCase):
                             spokes: [{seq: 1, yaw_deg: 90, range_profile: profile,
                                 range_profile_bin_size_m: 0.05}]}}};
                 const green = () => {
-                    const data = ctx.getImageData(687, 398, 5, 5).data;
+                    const data = ctx.getImageData(canvas.width / 2 - 289 - 2,
+                        canvas.height / 2 - 2, 5, 5).data;
                     let sum = 0;
                     for (let i = 1; i < data.length; i += 4) sum += data[i];
                     return sum;
@@ -736,10 +1009,10 @@ class RadarAppTests(unittest.TestCase):
                 reset.gimbal_scan.intensity_ppi.generation = 'new-sweep';
                 renderRadarFrame(reset);
                 return {rightGain, leftGain,
-                    resetDifference: green(689, 400) - beforeRight};
+                    resetDifference: green(111, 400) - beforeLeft};
             }""")
-            self.assertGreater(result["rightGain"], 50, result)
-            self.assertGreater(result["rightGain"], abs(result["leftGain"]) + 50, result)
+            self.assertGreater(result["leftGain"], 50, result)
+            self.assertGreater(result["leftGain"], abs(result["rightGain"]) + 50, result)
             self.assertLess(abs(result["resetDifference"]), 10, result)
             browser.close()
 
@@ -1136,7 +1409,13 @@ class RadarAppTests(unittest.TestCase):
                 })"""
             )
             page.wait_for_function("displayedCameraFrameId === 7")
+            rotation = page.get_by_label('画面旋转角度', exact=True)
+            rotation.fill('90')
+            rotation.press('Enter')
             self.assertTrue(page.evaluate("freezeCalibrationSnapshot()"))
+            self.assertTrue(rotation.is_disabled())
+            self.assertTrue(page.get_by_role('button', name='顺时针 1°', exact=True).is_disabled())
+            self.assertTrue(page.evaluate('calibrationSnapshot.pointPixels[0].py > canvas.height / 2'))
             page.evaluate("liveSpatialAnalysis.rawPoints[0].z = 99")
             picked = page.evaluate(
                 """() => {
@@ -1167,6 +1446,9 @@ class RadarAppTests(unittest.TestCase):
             self.assertEqual(saved["set"], "fit")
             self.assertEqual(saved["sync_offset_ms"], 12)
             self.assertEqual(page.evaluate("displayedCameraFrameId"), 7)
+            page.evaluate('releaseCalibrationSnapshot()')
+            self.assertTrue(rotation.is_enabled())
+            self.assertEqual(float(rotation.input_value()), 90)
             browser.close()
 
     def test_calibration_ppi_hides_ghost_canvas_and_lists_only_frozen_raw_points(self):

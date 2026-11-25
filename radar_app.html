@@ -220,6 +220,14 @@
             gap: 5px 8px;
         }
 
+        .ppi-display-range-control {
+            display: inline-flex;
+            flex: 0 0 auto;
+            align-items: center;
+            gap: 5px;
+            white-space: nowrap;
+        }
+
         .ppi-view-toolbar input[type="range"] {
             width: 72px;
             height: 12px;
@@ -229,7 +237,7 @@
         }
 
         #intensityPpiStatus {
-            flex: 1 1 auto;
+            flex: 1 1 9em;
             min-width: 0;
             line-height: 1.35;
             white-space: nowrap;
@@ -255,6 +263,7 @@
         .ppi-status-row {
             display: flex;
             align-items: center;
+            flex-wrap: wrap;
             gap: 5px;
             margin-top: 4px;
         }
@@ -273,6 +282,41 @@
             height: 16px;
             padding: 0;
             font-size: 10px;
+        }
+
+        #ppiDisplayRangeSelect {
+            height: 16px;
+            padding: 0 2px;
+            font-size: 10px;
+        }
+
+        .ppi-rotation-control {
+            display: inline-flex;
+            flex: 0 0 auto;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 3px;
+            max-width: 100%;
+        }
+
+        .ppi-rotation-control button, #ppiRotationInput {
+            background: #102433;
+            color: #d6fbff;
+            border: 1px solid #35e6ff88;
+            border-radius: 4px;
+            box-sizing: border-box;
+            min-height: 20px;
+            padding: 1px 3px;
+            font: inherit;
+        }
+
+        .ppi-rotation-control button { cursor: pointer; }
+        .ppi-rotation-control button[data-rotation-hold] { touch-action: none; user-select: none; }
+        .ppi-rotation-control :disabled { opacity: 0.55; cursor: default; }
+        #ppiRotationInput { width: 4.8em; }
+
+        @media (pointer: coarse) {
+            .ppi-rotation-control button, #ppiRotationInput { min-height: 30px; }
         }
 
         .ppi-contrast-label {
@@ -1172,6 +1216,30 @@
             }
         }
 
+        @media (min-width: 1081px) {
+            .radar-layout:not(.camera-view-collapsed, .radar-view-collapsed) .main-visual {
+                display: grid;
+                grid-template-columns: minmax(0, 1fr);
+                grid-template-rows: auto minmax(0, 1fr) auto;
+            }
+
+            .radar-layout:not(.camera-view-collapsed) .local-map-badge {
+                flex-basis: 208px;
+            }
+
+            .radar-layout:not(.camera-view-collapsed) .main-visual #radarCanvas,
+            .radar-layout:not(.camera-view-collapsed) .main-visual:has(#ppiViewSelect option[value="intensity"]:checked) #radarCanvas {
+                width: auto;
+                height: auto;
+                min-height: 0;
+                max-width: 100%;
+                max-height: 100%;
+                box-sizing: border-box;
+                aspect-ratio: 1;
+                justify-self: center;
+            }
+        }
+
         @media (max-width: 1080px) {
             body {
                 height: auto;
@@ -1476,14 +1544,35 @@
                             <input id="ppiDisplayThresholdInput" type="range" min="0" max="95" value="25" aria-label="TLV2 相对显示门限">
                             <label for="ppiDisplayBrightnessInput">亮度</label>
                             <input id="ppiDisplayBrightnessInput" type="range" min="10" max="100" value="60" aria-label="TLV2 显示亮度">
-                        </div>
-                        <div class="ppi-status-row">
-                            <div id="intensityPpiStatus" role="status">切换后显示实测方位线；未采样方位留白。仅调显示，不是 SNR 门限</div>
                             <label class="ppi-contrast-label" for="ppiContrastMode">回波对比</label>
                             <select id="ppiContrastMode" aria-label="TLV2 回波对比方式" title="仅改变显示；原始 TLV2 数据不变">
                                 <option value="adaptive" selected>背景扣除</option>
                                 <option value="raw">原始强度</option>
                             </select>
+                        </div>
+                        <div class="ppi-status-row">
+                            <span class="ppi-display-range-control" title="仅缩放 PPI，不改雷达配置或地图；TLV2 无米制距离轴时继续显示距离格">
+                                <label for="ppiDisplayRangeSelect">显示范围</label>
+                                <select id="ppiDisplayRangeSelect">
+                                    <option value="auto">跟随配置</option>
+                                    <option value="15">15 m</option>
+                                    <option value="30">30 m</option>
+                                    <option value="50">50 m</option>
+                                    <option value="100">100 m</option>
+                                    <option value="200">200 m</option>
+                                </select>
+                            </span>
+                            <div class="ppi-rotation-control" id="ppiRotationControls" role="group" aria-label="画面旋转（仅显示）"
+                                 title="仅旋转 PPI 显示，不转电机。点按步进，长按 1° 按钮连续旋转。">
+                                <span>画面旋转</span>
+                                <button type="button" data-rotation-step="-10" aria-label="逆时针 10°">↶10°</button>
+                                <button type="button" data-rotation-step="-1" data-rotation-hold aria-label="逆时针 1°">↶1°</button>
+                                <input type="number" id="ppiRotationInput" aria-label="画面旋转角度" step="any" value="0">
+                                <button type="button" data-rotation-step="1" data-rotation-hold aria-label="顺时针 1°">↷1°</button>
+                                <button type="button" data-rotation-step="10" aria-label="顺时针 10°">↷10°</button>
+                                <button type="button" id="ppiRotationReset" aria-label="画面旋转归零">归零</button>
+                            </div>
+                            <div id="intensityPpiStatus" role="status">切换后显示实测方位线；未采样方位留白。仅调显示，不是 SNR 门限</div>
                         </div>
                         <div id="ppiCoverageStatus" role="status">方位覆盖：等待服务端诊断；外圈短刻度表示采样位置，不是目标</div>
                     </div>
@@ -1818,6 +1907,8 @@
                     ? mapToCanvas(point.x, point.y) : null),
                 cameraPixels,
             };
+            ppiDisplayRangeSelect.disabled = true; // 冻结帧点选仍使用冻结时的像素坐标。
+            setPpiRotationLocked(true);
             calibrationRadarSelection = null;
             calibrationImageSelection = null;
             clearCalibrationPointSelection();
@@ -1831,6 +1922,8 @@
 
         function releaseCalibrationSnapshot() {
             calibrationSnapshot = null;
+            ppiDisplayRangeSelect.disabled = false;
+            setPpiRotationLocked(false);
             calibrationRadarSelection = null;
             calibrationImageSelection = null;
             clearCalibrationPointSelection();
@@ -2271,11 +2364,36 @@
             requestCameraFrame(sync);
         }
 
-        // PPI 网格始终为整圆；距离刻度由 cfarFovCfg 控制，AoA 限幅只影响实际回波。
+        // CFG 距离定义地图坐标域；PPI 缩放只改变画布投影。
         let radarRangeY = 15;
         let radarAzimuthMinDeg = -90;
         let radarAzimuthMaxDeg = 90;
         let radarRangeX = radarRangeY;
+        const ppiDisplayRangeSelect = document.getElementById('ppiDisplayRangeSelect');
+        const ppiRotationControls = document.getElementById('ppiRotationControls');
+        const ppiRotationInput = document.getElementById('ppiRotationInput');
+        const PPI_ROTATION_STORAGE_KEY = 'radar_ppi_display_rotation_deg';
+        const PPI_ROTATION_HOLD_DELAY_MS = 350;
+        const PPI_ROTATION_REPEAT_MS = 100;
+        let ppiRotationDeg = 0;
+        try {
+            const saved = Number(localStorage.getItem(PPI_ROTATION_STORAGE_KEY));
+            if (Number.isFinite(saved)) ppiRotationDeg = normalizePpiRotation(saved);
+        } catch (_) { /* Display adjustment still works without browser storage. */ }
+        ppiRotationInput.value = ppiRotationDeg;
+        let ppiRotationRad = ppiRotationDeg * Math.PI / 180;
+        let ppiRotationCos = Math.cos(ppiRotationRad);
+        let ppiRotationSin = Math.sin(ppiRotationRad);
+        let ppiRotationHold = null;
+        const PPI_SENSOR_REFERENCE = '雷达自身坐标 · +Y 向上';
+        const PPI_FORWARD_REFERENCE = '上=设定前向 · 实物方向待核对';
+        const PPI_NO_ANGLE_REFERENCE = '无可靠配准方位';
+        let lastPointPpiLayers = null;
+        let lastPointPpiReference = PPI_SENSOR_REFERENCE;
+
+        function ppiDisplayRangeM() {
+            return Number(ppiDisplayRangeSelect.value) || Math.max(radarRangeY, radarRangeX, 1);
+        }
         const DEFAULT_BLIND_ZONE_M = 0.35; // 近场盲区默认值：过滤天线串扰、雷达罩/支架反射等贴脸鬼点
         const RADAR_BLIND_ZONE_STORAGE_KEY = 'radar_blind_zone_m';
         let blindZoneM = DEFAULT_BLIND_ZONE_M;
@@ -2572,7 +2690,7 @@
                     const mapPoint = transformRadarPointToLocalMap(p);
                     const confidence = pointConfidence(p);
                     const hitScale = Math.min(1.4, Math.max(0.35, confidence / 16));
-                    // 坐标换算：跟随当前显示量程，保证静态地图和距离环一致。
+                    // 地图格坐标随检测配置，不随 PPI 显示缩放。
                     let gx = Math.floor((mapPoint.x + radarRangeX) / cellW);
                     let gy = Math.floor(mapPoint.y / cellH);
 
@@ -2593,6 +2711,10 @@
         function drawStaticMap() {
             if (!showStaticMap) return;
             ctx.save();
+            const cx = canvas.width / 2, cy = canvas.height / 2;
+            const scale = radarPpiPixelsPerMetre();
+            ctx.translate(cx, cy);
+            ctx.rotate(ppiRotationRad);
             // 遍历整个网格
             const cellW = (2 * radarRangeX) / GRID_W;
             const cellH = radarRangeY / GRID_H;
@@ -2600,21 +2722,12 @@
                 for (let gx = 0; gx < GRID_W; gx++) {
                     let val = occupancyGrid[gy * GRID_W + gx];
                     if (val > 3.0) { // 超过显影阈值才画出来 (多帧累加才有效)
-                        // 计算这一个小方格在 Canvas 上的物理像素坐标
-                        // px1, py1 是方块左下角(真实物理y数值更小)；px2, py2是方块右上角
-                        let p_bl = mapToCanvas(gx * cellW - radarRangeX, gy * cellH);
-                        let p_tr = mapToCanvas((gx + 1) * cellW - radarRangeX, (gy + 1) * cellH);
-
-                        let px = p_bl.px;
-                        let py = p_tr.py; // 在屏幕上，y轴反向，右上角的py反而更小(更靠上)
-                        let w = p_tr.px - p_bl.px;
-                        let h = p_bl.py - p_tr.py;
-
                         // 数值越高，越不透明并越发青色 (最高 0.8 alpha)
                         let alpha = Math.min(0.8, (val - 3.0) / 7.0 * 0.8);
                         ctx.fillStyle = `rgba(0, 200, 255, ${alpha})`;
                         // 考虑格子的微小间隙，稍微多渲染 0.5px 以防锯齿
-                        ctx.fillRect(px, py - 0.5, w + 0.5, h + 1);
+                        ctx.fillRect((gx * cellW - radarRangeX) * scale, -(gy + 1) * cellH * scale - 0.5,
+                            cellW * scale + 0.5, cellH * scale + 1);
                     }
                 }
             }
@@ -2994,8 +3107,7 @@
         const staticObstacleMapper = new StaticObstacleMapper();
 
         function radarPpiPixelsPerMetre() {
-            return Math.min(canvas.width, canvas.height) * 0.46 /
-                Math.max(radarRangeY, radarRangeX, 1);
+            return Math.min(canvas.width, canvas.height) * 0.46 / ppiDisplayRangeM();
         }
 
         function mapToCanvas(x_m, y_m) {
@@ -3255,9 +3367,30 @@
             return qualityPoints.filter(p => linearPoints.has(p) || stableStrongPoints.has(p));
         }
 
-        function drawGrid() {
+        function drawGrid(reference = PPI_SENSOR_REFERENCE) {
             // PPI 坐标网格固定为整圆；后方是否有回波由实测配准数据决定。
-            drawGrid360();
+            drawGrid360(null, 'm', undefined, false, reference);
+        }
+
+        function paintPointPpi(paintLayers, reference = PPI_SENSOR_REFERENCE) {
+            lastPointPpiLayers = paintLayers;
+            lastPointPpiReference = reference;
+            drawGrid(reference);
+            if (!paintLayers) return;
+            if (ppiDisplayRangeSelect.value === 'auto') {
+                paintLayers();
+                return;
+            }
+            ctx.save();
+            try {
+                ctx.beginPath();
+                ctx.arc(canvas.width / 2, canvas.height / 2,
+                    Math.min(canvas.width, canvas.height) * 0.46, 0, Math.PI * 2);
+                ctx.clip();
+                paintLayers();
+            } finally {
+                ctx.restore();
+            }
         }
 
         // 画一艘带转向的船形 SVG
@@ -3267,7 +3400,7 @@
             // 算物理朝向角（如果静止，朝上）
             let heading = (vx === 0 && vy === 0) ? -Math.PI / 2 : Math.atan2(-vy, vx);
             // 旋转到船头朝向
-            ctx.rotate(heading);
+            ctx.rotate(heading + ppiRotationRad);
 
             // 绘制尖头船图形 (长16宽10)
             ctx.beginPath();
@@ -3296,10 +3429,6 @@
                 const rawH = Math.max(STATIC_OBSTACLE_BOX_MIN, obs.maxY - obs.minY + 0.35);
                 const boxW = Math.min(STATIC_OBSTACLE_BOX_MAX, rawW);
                 const boxH = Math.min(STATIC_OBSTACLE_BOX_MAX, rawH);
-                const tl = mapToCanvas(obs.x - boxW / 2, obs.y + boxH / 2);
-                const br = mapToCanvas(obs.x + boxW / 2, obs.y - boxH / 2);
-                const w = br.px - tl.px;
-                const h = br.py - tl.py;
                 const center = mapToCanvas(obs.x, obs.y);
                 const dist = Math.hypot(obs.x, obs.y).toFixed(1);
 
@@ -3312,8 +3441,7 @@
                 ctx.lineWidth = 2;
                 ctx.setLineDash([6, 4]);
                 ctx.globalAlpha = alpha;
-                ctx.fillRect(tl.px, tl.py, w, h);
-                ctx.strokeRect(tl.px, tl.py, w, h);
+                paintPpiBox(obs.x - boxW / 2, obs.y + boxH / 2, boxW, boxH, true);
                 ctx.globalAlpha = 1;
                 ctx.setLineDash([]);
                 ctx.fillStyle = obs.isMovingCandidate ? '#ffd37a' : '#7fdcff';
@@ -3329,16 +3457,28 @@
         function mapToCanvas360(x_m, y_m) {
             const cx = canvas.width / 2;
             const cy = canvas.height / 2;
-            const radiusPx = Math.min(canvas.width, canvas.height) * 0.46;
-            const rangeM = Math.max(radarRangeY, radarRangeX, 1);
+            const metrePx = radarPpiPixelsPerMetre();
             return {
-                px: cx + (x_m / rangeM) * radiusPx,
-                py: cy - (y_m / rangeM) * radiusPx
+                px: cx + (x_m * ppiRotationCos + y_m * ppiRotationSin) * metrePx,
+                py: cy + (x_m * ppiRotationSin - y_m * ppiRotationCos) * metrePx
             };
         }
 
+        function paintPpiBox(left, top, width, height, fill = false) {
+            const origin = mapToCanvas(left, top);
+            const scale = radarPpiPixelsPerMetre();
+            ctx.save();
+            ctx.translate(origin.px, origin.py);
+            ctx.rotate(ppiRotationRad);
+            if (fill) ctx.fillRect(0, 0, width * scale, height * scale);
+            ctx.strokeRect(0, 0, width * scale, height * scale);
+            ctx.restore();
+            return origin;
+        }
+
         function drawGrid360(axisMax = null, axisUnit = 'm',
-                             caption = '360° PPI 网格（非实测覆盖）', opaque = false) {
+                             caption = '360° PPI 网格（非实测覆盖）', opaque = false,
+                             reference = PPI_SENSOR_REFERENCE) {
             updateRadarDisplayRange();
             ctx.fillStyle = opaque ? '#080c14' : 'rgba(8, 12, 20, 0.55)';
             ctx.fillRect(0, 0, canvas.width, canvas.height);
@@ -3347,7 +3487,7 @@
             const cy = canvas.height / 2;
             const radiusPx = Math.min(canvas.width, canvas.height) * 0.46;
             const rangeM = Number.isFinite(axisMax) && axisMax > 0
-                ? axisMax : Math.max(radarRangeY, radarRangeX, 1);
+                ? axisMax : ppiDisplayRangeM();
 
             ctx.save();
             ctx.strokeStyle = 'rgba(0, 255, 204, 0.15)';
@@ -3372,6 +3512,16 @@
                 ctx.stroke();
             }
 
+            // This is a fixed screen guide, intentionally not a measured azimuth tick.
+            ctx.strokeStyle = ctx.fillStyle = '#f4b955';
+            ctx.beginPath();
+            ctx.moveTo(cx, cy - radiusPx - 8);
+            ctx.lineTo(cx, cy - radiusPx + 2);
+            ctx.stroke();
+            ctx.font = 'bold 11px Tahoma';
+            ctx.textAlign = 'center';
+            ctx.fillText('对准参考 0°', cx, cy - radiusPx - 12);
+
             ctx.fillStyle = '#00ffcc';
             ctx.beginPath();
             ctx.arc(cx, cy, 5, 0, Math.PI * 2);
@@ -3380,7 +3530,103 @@
             ctx.font = 'bold 12px Tahoma';
             ctx.textAlign = 'right';
             ctx.fillText(caption, canvas.width - 12, canvas.height - 12);
+            ctx.textAlign = 'left';
+            ctx.fillStyle = '#b9dfe7';
+            if (ppiRotationDeg !== 0) {
+                if (reference === PPI_FORWARD_REFERENCE) reference = '画面已旋转 · 实物方向待核对';
+                else if (reference === PPI_SENSOR_REFERENCE) reference = '雷达自身坐标 · 画面已旋转';
+            }
+            ctx.fillText(reference, 12, canvas.height - 12);
             ctx.restore();
+        }
+
+        function normalizePpiDegrees(degrees) {
+            return ((degrees % 360) + 360) % 360;
+        }
+
+        function normalizePpiRotation(degrees) {
+            const centidegrees = Math.round((degrees % 360) * 100);
+            return (((centidegrees + 18000) % 36000 + 36000) % 36000 - 18000) / 100;
+        }
+
+        function setPpiRotation(degrees) {
+            const next = Number.isFinite(degrees) ? normalizePpiRotation(degrees) : ppiRotationDeg;
+            ppiRotationInput.value = calibrationSnapshot ? ppiRotationDeg : next;
+            if (calibrationSnapshot || next === ppiRotationDeg) return;
+            ppiRotationDeg = next;
+            ppiRotationRad = next * Math.PI / 180;
+            ppiRotationCos = Math.cos(ppiRotationRad);
+            ppiRotationSin = Math.sin(ppiRotationRad);
+            try {
+                if (next === 0) localStorage.removeItem(PPI_ROTATION_STORAGE_KEY);
+                else localStorage.setItem(PPI_ROTATION_STORAGE_KEY, String(next));
+            } catch (_) { /* Keep the adjustment for this page. */ }
+            redrawPpiDisplay();
+        }
+
+        function stopPpiRotationHold(event) {
+            if (!ppiRotationHold || (event?.pointerId !== undefined &&
+                event.pointerId !== ppiRotationHold.pointerId)) return;
+            clearTimeout(ppiRotationHold.timer);
+            ppiRotationHold = null;
+        }
+
+        function setPpiRotationLocked(locked) {
+            if (locked) stopPpiRotationHold();
+            for (const control of ppiRotationControls.querySelectorAll('button, input')) control.disabled = locked;
+        }
+
+        function bindPpiRotationControls() {
+            const commitAngle = () => setPpiRotation(ppiRotationInput.valueAsNumber);
+            ppiRotationInput.addEventListener('change', commitAngle);
+            ppiRotationInput.addEventListener('keydown', event => {
+                if (event.key === 'Enter') commitAngle();
+            });
+            document.getElementById('ppiRotationReset').addEventListener('click', () => setPpiRotation(0));
+            for (const button of ppiRotationControls.querySelectorAll('[data-rotation-step]')) {
+                const step = Number(button.dataset.rotationStep);
+                const canHold = button.hasAttribute('data-rotation-hold');
+                const advance = () => setPpiRotation(ppiRotationDeg + step);
+                button.addEventListener('click', event => {
+                    // Pointer presses on the fine controls already stepped on pointerdown.
+                    if (!canHold || event.detail === 0) advance();
+                });
+                if (!canHold) continue;
+                button.addEventListener('pointerdown', event => {
+                    if (!event.isPrimary || event.button !== 0 || ppiRotationHold || calibrationSnapshot) return;
+                    button.setPointerCapture(event.pointerId);
+                    const hold = {pointerId: event.pointerId, timer: null};
+                    ppiRotationHold = hold;
+                    const repeat = () => {
+                        if (ppiRotationHold !== hold || document.hidden || calibrationSnapshot) {
+                            if (ppiRotationHold === hold) stopPpiRotationHold();
+                            return;
+                        }
+                        advance();
+                        hold.timer = setTimeout(repeat, PPI_ROTATION_REPEAT_MS);
+                    };
+                    advance();
+                    hold.timer = setTimeout(repeat, PPI_ROTATION_HOLD_DELAY_MS);
+                });
+                button.addEventListener('lostpointercapture', stopPpiRotationHold);
+                button.addEventListener('contextmenu', event => event.preventDefault());
+            }
+            for (const type of ['pointerup', 'pointercancel', 'blur', 'pagehide']) {
+                window.addEventListener(type, stopPpiRotationHold);
+            }
+            document.addEventListener('visibilitychange', () => {
+                if (document.hidden) stopPpiRotationHold();
+            });
+        }
+
+        function reflectPpiBearing(degrees) {
+            // Encoder yaw and screen bearing both start at forward but increase in opposite directions.
+            // Reflection is its own inverse: use it for both drawing and hit-testing.
+            return normalizePpiDegrees(-degrees);
+        }
+
+        function yawToPpiBearing(yaw) {
+            return normalizePpiDegrees(reflectPpiBearing(yaw) + ppiRotationDeg);
         }
 
         function ingestIntensityPpi(batch) {
@@ -3501,11 +3747,23 @@
             });
         }
 
-        function renderIntensityPpiFrame(data, changed) {
+        function intensityDisplayOptions() {
+            return {
+                threshold: Math.max(0, Math.min(0.95,
+                    Number(document.getElementById('ppiDisplayThresholdInput').value) / 100)),
+                brightness: Math.max(0.1, Math.min(1,
+                    Number(document.getElementById('ppiDisplayBrightnessInput').value) / 100)),
+                adaptive: document.getElementById('ppiContrastMode').value === 'adaptive'
+            };
+        }
+
+        function renderIntensityPpiFrame(data, changed, refreshRangeProfile = true) {
             updateRadarDisplayRange();
-            lastRangeProfile = Array.isArray(data.range_profile) ? data.range_profile : [];
-            lastRangeProfileBinSizeM = Number(data.range_profile_bin_size_m) || null;
-            drawRangeProfile(lastRangeProfile);
+            if (refreshRangeProfile) {
+                lastRangeProfile = Array.isArray(data.range_profile) ? data.range_profile : [];
+                lastRangeProfileBinSizeM = Number(data.range_profile_bin_size_m) || null;
+                drawRangeProfile(lastRangeProfile);
+            }
             const spokes = intensityPpiState.spokes;
             const status = document.getElementById('intensityPpiStatus');
             const registration = data.gimbal_scan && data.gimbal_scan.live_registration;
@@ -3531,8 +3789,11 @@
                 const turn = registration.latest_complete_turn;
                 const turnReject = turn ? Object.values(turn.registration_rejected || {})
                     .reduce((sum, count) => sum + (Number(count) || 0), 0) : 0;
+                const turnEndpoints = turn && [turn.max_gap_start_deg, turn.max_gap_end_deg].every(Number.isFinite)
+                    ? ` (${yawToPpiBearing(turn.max_gap_start_deg).toFixed(2)}°→${yawToPpiBearing(turn.max_gap_end_deg).toFixed(2)}°)`
+                    : '';
                 const turnGap = turn && Number.isFinite(turn.max_gap_deg)
-                    ? `${turn.max_gap_deg.toFixed(2)}° (${turn.max_gap_start_deg.toFixed(2)}°→${turn.max_gap_end_deg.toFixed(2)}°)`
+                    ? `${turn.max_gap_deg.toFixed(2)}°${turnEndpoints}`
                     : '未知';
                 const turnFrames = turn && Number.isInteger(turn.first_frame_num) &&
                     Number.isInteger(turn.last_frame_num)
@@ -3565,7 +3826,7 @@
                     ` · 最大角间隔 ${gap} · 累计拒绝事件 ${rejectTotal}` +
                     (coverage.capacity_limited ? ' · 容量截断' : '') + ' · 外圈短刻度=采样位置' +
                     (experimentalClock ? ` · ${clockLabel}` : '');
-                coverageStatus.title = '最近完整圈按编码器连续行程360°统计；缺口端点帧是两侧观测边界，不代表端点帧有故障；区间内原因可能未判定。跨圈及主机解包时间与RF采集时间的差异尚未标定，不代表精确物理方位覆盖。有效线与角间隔基于服务端滚动窗口，网页增量传输可能暂时落后；不是完整周扫验收，也不是波束覆盖率。' +
+                coverageStatus.title = '最近完整圈按编码器连续行程360°统计；端点方位按当前屏幕坐标显示（从屏幕正上方顺时针增加，含画面偏角）。缺口端点帧是两侧观测边界，不代表端点帧有故障；区间内原因可能未判定。跨圈及主机解包时间与RF采集时间的差异尚未标定，不代表精确物理方位覆盖。有效线与角间隔基于服务端滚动窗口，网页增量传输可能暂时落后；不是完整周扫验收，也不是波束覆盖率。' +
                     '拒绝事件自配准器重置累计，包含帧拒绝及编码器时间异常，不是本圈丢帧数。原因：' +
                     (rejected.map(([reason,count])=>`${reason}:${count}`).join(', ') || '无');
             } else {
@@ -3575,16 +3836,12 @@
             const binSize = spokes.length ? spokes[0].axisM :
                 (Number.isFinite(lastRangeProfileBinSizeM) && lastRangeProfileBinSizeM > 0
                     ? lastRangeProfileBinSizeM : null);
-            const axisMax = binSize ? Math.max(radarRangeX, radarRangeY, 1)
+            const axisMax = binSize ? ppiDisplayRangeM()
                 : (spokes.length ? spokes[0].range_profile.length - 1 : Math.max(radarRangeX, radarRangeY, 1));
             const blindZone = getBlindZoneM();
-            const threshold = Math.max(0, Math.min(0.95,
-                Number(document.getElementById('ppiDisplayThresholdInput').value) / 100));
-            const brightness = Math.max(0.1, Math.min(1,
-                Number(document.getElementById('ppiDisplayBrightnessInput').value) / 100));
-            const adaptive = document.getElementById('ppiContrastMode').value === 'adaptive';
+            const {threshold, brightness, adaptive} = intensityDisplayOptions();
             status.textContent = `${spokes.length} 条实测方位线 · 未采样方位留白 · ` +
-                (binSize ? `盲区 ${blindZone.toFixed(2)}m` : '米制盲区未应用') +
+                (binSize ? `盲区 ${blindZone.toFixed(2)}m` : '无米制轴，按距离格显示') +
                 ` · 有界扇形 · ${adaptive ? '背景扣除' : '原始强度'} · 抑制 ${Math.round(threshold * 100)}% / 亮度 ${Math.round(brightness * 100)}%`;
             status.title = (binSize ? '理论距离轴，未经实测标定' :
                 '距离格索引，未标定；米制盲区未应用：缺少距离格宽') +
@@ -3594,8 +3851,20 @@
             const now = performance.now();
             if (!changed && now - intensityPpiState.lastRenderAt < 100) return;
             intensityPpiState.lastRenderAt = now;
-            drawGrid360(axisMax, binSize ? 'm' : 'bin',
-                'TLV2 强度 PPI · 未采样方位留白', true);
+            paintIntensityPpi(spokes, binSize, axisMax, blindZone, {threshold, brightness, adaptive});
+        }
+
+        function intensityPpiBinWindow(binCount, binSize, axisMax, blindZone) {
+            const maxBin = binSize ? Math.min(binCount - 1, Math.floor(axisMax / binSize)) : binCount - 1;
+            const firstBin = binSize ? Math.max(1, Math.ceil(blindZone / binSize)) : 1;
+            const step = Math.max(1, Math.ceil(maxBin / (Math.min(canvas.width, canvas.height) * 0.46)));
+            return {firstBin, maxBin, step};
+        }
+
+        function paintIntensityPpi(spokes, binSize, axisMax, blindZone, options) {
+            const {threshold, brightness, adaptive} = options;
+            drawGrid360(axisMax, binSize ? 'm' : 'bin', 'TLV2 强度 PPI · 未采样方位留白', true,
+                spokes.length ? PPI_FORWARD_REFERENCE : PPI_NO_ANGLE_REFERENCE);
             const radiusPx = Math.min(canvas.width, canvas.height) * 0.46;
             const cx = canvas.width / 2;
             const cy = canvas.height / 2;
@@ -3606,7 +3875,7 @@
             ctx.lineWidth = 2;
             ctx.beginPath();
             for (const spoke of spokes) {
-                const angle = (spoke.yaw_deg - 90) * Math.PI / 180;
+                const angle = (yawToPpiBearing(spoke.yaw_deg) - 90) * Math.PI / 180;
                 ctx.moveTo(cx + Math.cos(angle) * (radiusPx + 3), cy + Math.sin(angle) * (radiusPx + 3));
                 ctx.lineTo(cx + Math.cos(angle) * (radiusPx + 7), cy + Math.sin(angle) * (radiusPx + 7));
             }
@@ -3633,16 +3902,13 @@
                 paintBlindZone();
                 return;
             }
-            const maxBin = binSize
-                ? Math.min(spokes[0].range_profile.length - 1, Math.floor(axisMax / binSize))
-                : spokes[0].range_profile.length - 1;
-            const firstBin = binSize ? Math.max(1, Math.ceil(blindZone / binSize)) : 1;
+            const {firstBin, maxBin, step} = intensityPpiBinWindow(
+                spokes[0].range_profile.length, binSize, axisMax, blindZone);
             if (maxBin < firstBin) {
                 paintBlindZone();
                 return;
             }
-            const step = Math.max(1, Math.ceil(maxBin / radiusPx));
-            const contrast = buildIntensityPpiContrastModel(spokes, firstBin, maxBin, step, adaptive);
+            const contrast = options.contrastModel || buildIntensityPpiContrastModel(spokes, firstBin, maxBin, step, adaptive);
             if (!(contrast.ceiling > contrast.floor)) {
                 paintBlindZone();
                 return;
@@ -3650,8 +3916,10 @@
             const paths = Array.from({length: 16}, () => new Path2D());
             for (const cell of buildIntensityPpiCells(spokes)) {
                 const spoke = cell.spoke;
-                const start = (cell.start_deg - 90) * Math.PI / 180;
-                const end = (cell.end_deg - 90) * Math.PI / 180;
+                // Reversing direction swaps the edges. Advance by the original width so
+                // a cell straddling zero stays a short arc instead of wrapping a whole turn.
+                const start = (yawToPpiBearing(cell.end_deg) - 90) * Math.PI / 180;
+                const end = start + (cell.end_deg - cell.start_deg) * Math.PI / 180;
                 for (let bin = firstBin; bin <= maxBin; bin += step) {
                     const value = ppiIntensityNormalized(spoke.range_profile[bin], bin, contrast);
                     if (value <= threshold) continue;
@@ -3707,11 +3975,10 @@
             drawRangeProfile(lastRangeProfile);
 
             const scan = data.gimbal_scan || {};
-            const liveRegistration = scan.live_registration || {};
             const blindZone = getBlindZoneM();
             const points = (scan.points || []).filter(pt => Math.hypot(pt.x, pt.y) >= blindZone && isPointUsable(pt));
-            drawGrid360();
-            drawGimbalScanPoints(points);
+            paintPointPpi(() => drawGimbalScanPoints(points), scan.mode === 'qd4310'
+                ? PPI_FORWARD_REFERENCE : '合成坐标 · 非实测方位');
 
             const pointLabel = scan.mode === 'qd4310' ? '实测角度·临时' : '360合成';
             setPointsDisplay(`${(scan.points || []).length}/${points.length} (输入/显示 · ${pointLabel})`);
@@ -4294,9 +4561,11 @@
                 selectedPoint: points.includes(previousPoint) ? previousPoint : null,
             };
             pointTrails = [];
-            drawGrid();
-            drawPoints(ctx, points);
-            drawReplayClusterOverlay(clusters, replaySpatialAnalysis.selectedClusterId, replaySpatialAnalysis.selectedPoint);
+            updatePointTrails(points);
+            paintPointPpi(() => {
+                drawPoints(ctx, points);
+                drawReplayClusterOverlay(clusters, replaySpatialAnalysis.selectedClusterId, replaySpatialAnalysis.selectedPoint);
+            });
             renderReplayTargetList(clusters, points.length);
             renderReplayPointDetail(replaySpatialAnalysis.selectedPoint);
             document.getElementById('frameDisplay').innerText = `回放 #${frame.frame_num}`;
@@ -4376,10 +4645,26 @@
 
             // 更新静态热力图模型
             updateStaticMap(staticPoints);
+            updatePointTrails(renderPoints);
+            paintPointPpi(() => drawLivePointPpiLayers(renderPoints, liveForwardClusters));
 
-            // 绘制底图（带余辉）
-            drawGrid();
+            // UI 数字更新
+            setPointsDisplay(`${rawPoints.length}/${renderPoints.length} (原始/显示 · 雷达原始点·未配准·静:${staticPoints.length}/${staticCandidates.length}/动:${dynamicPoints.length}+候:${promotedDynamicPoints.length})`);
+            document.getElementById('targetsDisplay').innerText = tracker.boats.filter(b => tracker.isBoatDrawable(b)).length;
+            const tlvTypes = Array.isArray(data.tlv_types) ? data.tlv_types.join(',') : '--';
+            const sideCount = Number.isFinite(Number(data.side_info_count)) ? Number(data.side_info_count) : 0;
+            const sideText = data.has_side_info ? `有 SNR (${sideCount})` : `无 SNR / TLV:${tlvTypes}`;
+            document.getElementById('sideInfoDisplay').innerText = sideText;
+            if (data.pointcloud_recording) {
+                updateRecordingHealth(data.pointcloud_recording);
+            }
+            if (data.runtime_health) updateSystemHealth(data.runtime_health);
+            renderLiveForwardObjectList(liveForwardClusters);
+            renderLivePointDetail();
+            drawCalibrationPpi();
+        }
 
+        function drawLivePointPpiLayers(renderPoints, liveForwardClusters) {
             // 绘制静态热力图（做为底层背景）
             drawStaticMap();
 
@@ -4405,17 +4690,12 @@
 
                         // 稍微给边界框加上一点 Padding
                         const padding = 0.3; // 0.3米
-                        const tl = mapToCanvas(minX - padding, maxY + padding);
-                        const br = mapToCanvas(maxX + padding, minY - padding);
-
-                        const w = br.px - tl.px;
-                        const h = br.py - tl.py;
-
                         ctx.save();
                         ctx.strokeStyle = 'rgba(0, 150, 255, 0.6)';
                         ctx.setLineDash([4, 4]); // 虚线框
                         ctx.lineWidth = 1.5;
-                        ctx.strokeRect(tl.px, tl.py, w, h);
+                        const tl = paintPpiBox(minX - padding, maxY + padding,
+                            maxX - minX + 2 * padding, maxY - minY + 2 * padding);
 
                         // 在旁边标记聚类包含的点数
                         ctx.fillStyle = 'rgba(0, 150, 255, 0.8)';
@@ -4476,24 +4756,9 @@
                 });
             }
 
-            // UI 数字更新
-            setPointsDisplay(`${rawPoints.length}/${renderPoints.length} (原始/显示 · 雷达原始点·未配准·静:${staticPoints.length}/${staticCandidates.length}/动:${dynamicPoints.length}+候:${promotedDynamicPoints.length})`);
-            document.getElementById('targetsDisplay').innerText = tracker.boats.filter(b => tracker.isBoatDrawable(b)).length;
-            const tlvTypes = Array.isArray(data.tlv_types) ? data.tlv_types.join(',') : '--';
-            const sideCount = Number.isFinite(Number(data.side_info_count)) ? Number(data.side_info_count) : 0;
-            const sideText = data.has_side_info ? `有 SNR (${sideCount})` : `无 SNR / TLV:${tlvTypes}`;
-            document.getElementById('sideInfoDisplay').innerText = sideText;
-            if (data.pointcloud_recording) {
-                updateRecordingHealth(data.pointcloud_recording);
-            }
-            if (data.runtime_health) updateSystemHealth(data.runtime_health);
-            renderLiveForwardObjectList(liveForwardClusters);
-            renderLivePointDetail();
-            drawCalibrationPpi();
         }
 
-        // 点云绘制：精细小点 + 轻微光晕，适合密集环境扫描
-        function drawPoints(ctx, points) {
+        function updatePointTrails(points) {
             pointTrails = pointTrails
                 .map(p => ({ ...p, alpha: p.alpha * POINT_TRAIL_DECAY }))
                 .filter(p => p.alpha >= POINT_TRAIL_MIN_ALPHA);
@@ -4511,7 +4776,10 @@
             if (pointTrails.length > POINT_TRAIL_MAX_POINTS) {
                 pointTrails = pointTrails.slice(pointTrails.length - POINT_TRAIL_MAX_POINTS);
             }
+        }
 
+        // 点云绘制：精细小点 + 轻微光晕，适合密集环境扫描
+        function drawPoints(ctx, points) {
             ctx.save();
             pointTrails.forEach(pt => {
                 const { px, py } = mapToCanvas(pt.x, pt.y);
@@ -5040,6 +5308,7 @@
             tracker.boats = [];
             tracker.currentClusters = [];
             pointTrails = [];
+            lastPointPpiLayers = null;
             resetReplayClusterTracks();
         }
 
@@ -5608,6 +5877,17 @@
                 drawGrid();
             }
         });
+
+        function redrawPpiDisplay() {
+            ctx.clearRect(0, 0, canvas.width, canvas.height); // 不保留旧方位或旧缩放下的余辉。
+            if (document.getElementById('ppiViewSelect').value === 'intensity') {
+                if (!replayState.active) renderIntensityPpiFrame(latestCalibrationRadarFrame || {}, true, false);
+            } else {
+                paintPointPpi(lastPointPpiLayers, lastPointPpiLayers ? lastPointPpiReference : PPI_SENSOR_REFERENCE);
+            }
+        }
+        ppiDisplayRangeSelect.addEventListener('change', redrawPpiDisplay);
+        bindPpiRotationControls();
 
         function parseCfgToForm(text) {
             const lines = text.split('\n');
