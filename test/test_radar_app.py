@@ -247,6 +247,73 @@ class RadarAppTests(unittest.TestCase):
     def _new_browser(self, playwright):
         return playwright.chromium.launch(headless=True, executable_path=str(CHROME_EXECUTABLE))
 
+    def test_radar_endpoint_history_is_selectable_after_switching_and_refreshing(self):
+        page_url = (Path(__file__).resolve().parents[1] / "radar_app.html").as_uri()
+        first, second, third = "172.20.10.10:8765", "192.168.43.36:8765", "192.168.1.42:9000"
+        with sync_playwright() as playwright:
+            browser = self._new_browser(playwright)
+            page = browser.new_page()
+            page.add_init_script("""
+                window.connectionAttempts = [];
+                class FakeWebSocket {
+                    static OPEN = 1;
+                    constructor(url) {
+                        window.connectionAttempts.push(url);
+                        this.readyState = 0;
+                        setTimeout(() => { this.readyState = 1; this.onopen(); }, 0);
+                    }
+                    send() {}
+                    close() { this.readyState = 3; this.onclose(); }
+                }
+                window.WebSocket = FakeWebSocket;
+            """)
+            page.goto(page_url)
+            page.evaluate("""([ip]) => {
+                localStorage.setItem('radar_last_ip', ip);
+                localStorage.setItem('radar_ip_history', JSON.stringify([ip]));
+            }""", [first])
+            page.reload()
+
+            address = page.locator("#wsInput")
+            connect = page.locator("#connectBtn")
+            menu = page.get_by_role("combobox", name="雷达历史地址")
+
+            def addresses():
+                return menu.locator('option[value]:not([value=""])').evaluate_all(
+                    "options => options.map(option => option.value)"
+                )
+
+            def connect_and_disconnect():
+                connect.click()
+                page.locator("#statusIndicator.connected").wait_for()
+                connect.click()
+                page.locator("#statusIndicator.connected").wait_for(state="detached")
+
+            self.assertEqual(address.input_value(), first)
+            self.assertEqual(menu.count(), 1)
+            self.assertEqual(addresses(), [first])
+            address.fill(second.split(":")[0])
+            connect_and_disconnect()
+            self.assertEqual(address.input_value(), second)
+            self.assertEqual(addresses(), [second, first])
+            address.fill(third)
+            connect_and_disconnect()
+            self.assertEqual(addresses(), [third, second, first])
+
+            menu.select_option(first)
+            self.assertEqual(address.input_value(), first)
+            self.assertEqual(page.evaluate("window.connectionAttempts"), [f"ws://{second}", f"ws://{third}"])
+            connect_and_disconnect()
+            self.assertEqual(addresses(), [first, third, second])
+
+            page.reload()
+            self.assertEqual(address.input_value(), first)
+            self.assertEqual(addresses(), [first, third, second])
+            menu.select_option(second)
+            self.assertEqual(address.input_value(), second)
+            self.assertEqual(page.evaluate("window.connectionAttempts"), [])
+            browser.close()
+
     def test_live_intensity_ppi_updates_current_radar_frame_label(self):
         with sync_playwright() as playwright:
             browser = self._new_browser(playwright)

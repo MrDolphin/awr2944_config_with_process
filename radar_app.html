@@ -71,6 +71,21 @@
             color: #000;
         }
 
+        .radar-endpoint-picker {
+            display: inline-flex;
+            gap: 4px;
+            vertical-align: middle;
+        }
+
+        #ip-history {
+            background-color: #162438;
+            border: 1px solid #00ffcc;
+            color: #fff;
+            border-radius: 4px;
+            width: 84px;
+            padding: 0 4px;
+        }
+
         .status-dot {
             width: 12px;
             height: 12px;
@@ -1274,9 +1289,13 @@
         <div class="logo">🌊 USV 雷达点云 PPI 视图</div>
         <div class="status-panel">
             <div class="input-group">
-                <input type="text" id="wsInput" list="ip-history" placeholder="雷达 IP (例如: 192.168.43.36)"
-                    value="192.168.43.36:8765">
-                <datalist id="ip-history"></datalist>
+                <span class="radar-endpoint-picker">
+                    <input type="text" id="wsInput" placeholder="雷达 IP (例如: 192.168.43.36)"
+                        value="192.168.43.36:8765">
+                    <select id="ip-history" aria-label="雷达历史地址">
+                        <option value="">历史地址</option>
+                    </select>
+                </span>
                 <button id="clearMapBtn" style="border-color: #555; color: #ccc; display: none;"
                     title="清除当前累积的静态背景">清空</button>
                 <button id="staticMapToggleBtn" style="border-color: #0099ff; color: #0099ff;">静态地图: 关</button>
@@ -4541,26 +4560,33 @@
         }
 
         // 记忆 IP 逻辑
+        function readIpHistory() {
+            try {
+                const saved = JSON.parse(localStorage.getItem('radar_ip_history') || '[]');
+                return Array.isArray(saved) ? saved.filter(ip => typeof ip === 'string' && ip.trim()) : [];
+            } catch {
+                return [];
+            }
+        }
+
+        function renderIpHistory(history) {
+            const menu = document.getElementById('ip-history');
+            menu.replaceChildren(new Option('历史地址', ''));
+            history.forEach(ip => menu.add(new Option(ip, ip)));
+        }
+
         function saveIpToHistory(ip) {
+            const history = [ip, ...readIpHistory().filter(item => item !== ip)].slice(0, 20);
             localStorage.setItem('radar_last_ip', ip);
-            let history = JSON.parse(localStorage.getItem('radar_ip_history') || '[]');
-            history = history.filter(item => item !== ip);
-            history.unshift(ip);
-            if (history.length > 5) history.pop();
             localStorage.setItem('radar_ip_history', JSON.stringify(history));
+            renderIpHistory(history);
         }
 
         function loadIpHistory() {
-            const list = JSON.parse(localStorage.getItem('radar_ip_history') || '[]');
-            const lastIp = localStorage.getItem('radar_last_ip') || list[0] || '192.168.43.36:8765';
-            const datalist = document.getElementById('ip-history');
-            datalist.innerHTML = '';
-            list.forEach(ip => {
-                const opt = document.createElement('option');
-                opt.value = ip;
-                datalist.appendChild(opt);
-            });
-            document.getElementById('wsInput').value = lastIp;
+            const history = readIpHistory();
+            const lastIp = localStorage.getItem('radar_last_ip');
+            renderIpHistory(lastIp && !history.includes(lastIp) ? [lastIp, ...history] : history);
+            if (lastIp || history.length) document.getElementById('wsInput').value = lastIp || history[0];
         }
 
         function loadNoiseBaseline() {
@@ -4763,6 +4789,10 @@
         });
 
         window.addEventListener('load', loadIpHistory);
+        document.getElementById('ip-history').addEventListener('change', ({target}) => {
+            if (target.value) document.getElementById('wsInput').value = target.value;
+            target.value = '';
+        });
         window.addEventListener('load', loadNoiseBaseline);
         window.addEventListener('load', loadBlindZoneParam);
         window.addEventListener('load', loadLineFilterParams);
