@@ -93,10 +93,12 @@
 
 ## 5. Phase 4：J9 以太网 `RPF1` 在线接入 + 船体运动补偿 + 板端 1D FFT 固件规格
 
-- [ ] **P4.1 数据源抽象与 `TcpRpf1Source` 在线接入**
-  - **目标文件**：`radar_server.py`、`profile_stream.py`、新增 `test/test_tcp_rpf1_source.py`
-  - **实施内容**：在 `radar_server.py` 中抽象 `SerialTlvSource` 与 `TcpRpf1Source`，将 `profile_stream.py`（`RPF1`）作为显式开关数据源接入 `LiveScanAssembler`（串口仍保持默认），使用 `127.0.0.1` 回环集成测试验证 400–800 条/s 剖面在线组装。
-  - **验收命令**：`.venv\Scripts\python.exe -B -m unittest discover -s test -p test_tcp_rpf1_source.py -v` 与 `test_profile_stream.py`。
+- [x] **P4.1 数据源抽象与 `TcpRpf1Source` 在线接入**（`b902dfc`）
+  - **目标文件**：`radar_server.py`、`profile_stream.py`、`radar_health.py`、`test/test_tcp_rpf1_source.py`。
+  - **实施内容**：`SerialTlvSource` 和 `TcpRpf1Source` 共享帧发布路径。默认使用串口 TLV。显式传入 `--data-source tcp-rpf1` 后默认监听 `127.0.0.1:9100`，可用 `--rpf1-host`、`--rpf1-port` 和 `--rpf1-mode connect` 改为主动连接。实时配准由独立的编码器样本提供方位，RPF1 方位保留为原始元数据。
+  - **软件验收**：向 `127.0.0.1` 按 600 条/s 的目标速率发送 480 条、每条 512 格的剖面。指定回归中从发送开始到末条完成在线配准耗时 0.805 s，实测 596.5 条/s。480 条全部配准，紧凑增量解码后逐格一致，接收丢帧、配准拒绝及解码错误均为 0，健康状态为 `streaming` / `tcp_rpf1`。CRC、魔数和长度错误触发计数与断连，新连接恢复成功。
+  - **回归命令**：使用 `.venv\Scripts\python.exe -B -m unittest discover -s test -p <文件名> -v` 分别运行 `test_tcp_rpf1_source.py`、`test_profile_stream.py`、`test_radar_server_serial.py`、`test_radar_health.py`、`test_live_scan.py`，共 76 项通过。全量 553 项中 551 项通过，2 项因 Windows 符号链接权限跳过，耗时 160.941 s。
+  - **硬件验收**：本次使用本机 TCP 回环、模拟串口和模拟编码器。J9 实机链路及板端采集时标待现场验证。
 
 - [ ] **P4.2 IMU/GNSS 航向去畸变与强度航迹相机投影**
   - **目标文件**：`scan_registration.py`、`live_scan.py`、`radar_server.py`、相关测试
