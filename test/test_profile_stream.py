@@ -1,5 +1,8 @@
 import struct
+import sys
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 
 class ProfileStreamTests(unittest.TestCase):
@@ -62,6 +65,30 @@ class ProfileStreamTests(unittest.TestCase):
 
 
 class LoopbackPressureTests(unittest.TestCase):
+    def test_windows_machine_metadata_and_loopback_avoid_wmi(self):
+        from tools import benchmark_profile_stream as benchmark
+
+        version = SimpleNamespace(major=10, minor=0, build=22631)
+        forbidden = AssertionError("Windows benchmark must not query WMI or platform identity APIs")
+        with (
+            patch.object(sys, "platform", "win32"),
+            patch.object(sys, "getwindowsversion", return_value=version, create=True),
+            patch.object(benchmark.platform, "_wmi_query", side_effect=forbidden, create=True),
+            patch.object(benchmark.platform, "platform", side_effect=forbidden),
+            patch.object(benchmark.platform, "uname", side_effect=forbidden),
+            patch.object(benchmark.platform, "processor", side_effect=forbidden),
+            patch.dict(benchmark.os.environ, PROCESSOR_IDENTIFIER="Test CPU", PROCESSOR_ARCHITECTURE="AMD64"),
+        ):
+            report = benchmark.run_benchmark(rate=100, duration_s=0.02, bins=2, batch_size=2)
+            expected = {"platform": "win32-10.0.22631", "processor": "Test CPU",
+                        "logical_cpus": benchmark.os.cpu_count(), "python": benchmark.platform.python_version()}
+            self.assertTrue(report["passed"], report)
+            self.assertEqual(report["machine"], expected)
+            self.assertEqual(benchmark._machine_metadata(), expected)
+
+            with patch.dict(benchmark.os.environ, PROCESSOR_IDENTIFIER=""):
+                self.assertEqual(benchmark._machine_metadata()["processor"], "AMD64")
+
     def test_normal_run_verifies_sequences_payload_and_latency(self):
         from tools.benchmark_profile_stream import run_benchmark
 

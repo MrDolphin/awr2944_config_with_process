@@ -12,6 +12,7 @@ from pathlib import Path
 import platform
 import socket
 import struct
+import sys
 import threading
 import time
 
@@ -43,6 +44,19 @@ def _latency(samples: list[int]) -> dict:
     ranks = {f"p{percent}": values[math.ceil(len(values) * percent / 100) - 1] / 1e6
              if values else None for percent in (50, 95, 99)}
     return dict(count=len(values), **ranks, max=values[-1] / 1e6 if values else None)
+
+
+def _machine_metadata() -> dict:
+    if sys.platform.startswith("win"):
+        # The platform identity APIs can block on WMI in Windows Python 3.12.
+        version = sys.getwindowsversion()
+        platform_name = f"{sys.platform}-{version.major}.{version.minor}.{version.build}"
+        processor = os.environ.get("PROCESSOR_IDENTIFIER") or os.environ.get("PROCESSOR_ARCHITECTURE", "")
+    else:
+        platform_name = platform.platform()
+        processor = platform.processor()
+    return {"platform": platform_name, "processor": processor,
+            "logical_cpus": os.cpu_count(), "python": platform.python_version()}
 
 
 def run_benchmark(*, rate: int, duration_s: float, bins: int = 512, batch_size: int = 8,
@@ -182,8 +196,7 @@ def run_benchmark(*, rate: int, duration_s: float, bins: int = 512, batch_size: 
         "latency_basis": ("simulated nominal sample creation to verified host receive, shared perf_counter_ns;"
                           " includes batching and pacing; not a board/host clock offset"),
         "workload": "one local sender and one local verifier, no UI, disk-writes, hardware or control service",
-        "machine": {"platform": platform.platform(), "processor": platform.processor(),
-                    "logical_cpus": os.cpu_count(), "python": platform.python_version()},
+        "machine": _machine_metadata(),
         "board_transport_verified": False,
     }
 
