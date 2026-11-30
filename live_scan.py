@@ -18,7 +18,8 @@ from typing import Any, Mapping, Sequence
 
 from scan_registration import (
     DEVICE_CPU_CLOCK, FRAME_COUNTER_CLOCK, HOST_PARSE_CLOCK,
-    AngleSample, DeviceCycleClock, estimate_frame_yaw, register_points,
+    AngleSample, DeviceCycleClock, HeadingHistory, HeadingSample, Registration,
+    apply_heading_compensation, estimate_frame_yaw, interpolate_heading, register_points,
 )
 
 
@@ -60,6 +61,9 @@ class LiveScanAssembler:
         rf_latency_s: float = 0.0,
         rf_time_calibrated: bool = False,
         clock_mode: str | None = None,
+        heading_compensation_enabled: bool = False,
+        heading_max_gap_s: float = 0.2,
+        heading_max_step_deg: float = 45.0,
     ) -> None:
         if direction not in (-1, 1):
             raise ValueError("direction must be +1 or -1")
@@ -115,6 +119,13 @@ class LiveScanAssembler:
         self._rf_latency_s = float(rf_latency_s)
         self._rf_time_calibrated = rf_time_calibrated
         self._uses_clock_brackets = self._rf_latency_s > 0 or self.time_basis != HOST_PARSE_CLOCK
+        if type(heading_compensation_enabled) is not bool:
+            raise ValueError("heading_compensation_enabled must be a boolean")
+        if (not math.isfinite(heading_max_gap_s) or heading_max_gap_s <= 0
+                or not 0 <= heading_max_step_deg < 180):
+            raise ValueError("heading limits require a positive gap and a step in [0, 180)")
+        self._heading_compensation_enabled = heading_compensation_enabled
+        self._heading_quality = {"max_gap_s": heading_max_gap_s, "max_step_deg": heading_max_step_deg}
         self._lock = threading.RLock()
         self.reset()
 
@@ -125,9 +136,18 @@ class LiveScanAssembler:
             "rf_time_calibrated": self._rf_time_calibrated,
         }
 
+    def _heading_metadata(self, registration: Registration | None) -> dict[str, Any]:
+        return {
+            "heading_compensation_enabled": self._heading_compensation_enabled,
+            "pose_compensated": registration.pose_compensated if registration else False,
+            "turntable_yaw_deg": registration.turntable_yaw_deg if registration else None,
+            "heading_deg": registration.heading_deg if registration else None,
+        }
+
     def reset(self) -> None:
         with self._lock:
             self._samples: deque[AngleSample] = deque(maxlen=2)
+            self._heading_history = HeadingHistory()
             self._clock_brackets: deque[tuple[AngleSample, AngleSample, float]] = deque(maxlen=128)
             self._pending: deque[dict[str, Any]] = deque()
             self._clock_anchor_s = None
@@ -144,7 +164,7 @@ class LiveScanAssembler:
             self._rejected: Counter[str] = Counter()
             self._registered_frames = 0
             self._last_frame_status: str | None = None
-            self._last_yaw_deg: float | None = None
+            self._last_registration: Registration | None = None
             self._last_sample_midpoint_s: float | None = None
             self._cumulative_angle_deg = 0.0
             self._map_points_count = 0
@@ -293,7 +313,7 @@ class LiveScanAssembler:
         }
         self._map_resets.append(self._last_map_reset)
         self._map_points_count = 0
-        self._last_yaw_deg = None
+        self._last_registration = None
         self._discontinuity_reason = reason
         self._map_truncated = False
         self._reset_turn_diagnostics()
@@ -375,12 +395,18 @@ class LiveScanAssembler:
             self._events.popleft()
             self._dropped_event_backlog += 1
         self._events.append(event)
+        if self._closed_heading_turn(event["registration_monotonic_s"]):
+            return
         if len(self._turn_decisions) == self._turn_decisions.maxlen:
             self._turn_evidence_truncated = True
         self._turn_decisions.append((event["frame_num"], event["host_monotonic_s"],
                                      event["status"]))
         if event["status"] != "registered":
             self._turn_rejected[event["status"]] += 1
+
+    def _closed_heading_turn(self, frame_time: float) -> bool:
+        return (self._heading_compensation_enabled and self._clock_closed_turn_s is not None
+                and frame_time <= self._clock_closed_turn_s)
 
     def _trim_measured_revolution(self) -> None:
         while (self._registered and
@@ -471,19 +497,50 @@ class LiveScanAssembler:
                         travel = span
                 if travel is not None:
                     self._cumulative_angle_deg += travel
-                    if self._uses_clock_brackets:
+                    if self._uses_clock_brackets or self._heading_compensation_enabled:
                         self._clock_brackets.append((before, measured, self._cumulative_angle_deg))
                     self._trim_measured_revolution()
                 else:
                     self._clear_map(decision.status, measured.query_completed_monotonic_s)
             self._samples.append(measured)
             self._last_sample_midpoint_s = measured.midpoint_s
-            self._process_pending()
+            self._process_pending(measured.query_completed_monotonic_s)
             if self._cumulative_angle_deg - self._turn_start_progress >= 360.0:
+                if self._heading_compensation_enabled and any(
+                    frame.get("registration_monotonic_s", frame["host_monotonic_s"]) <= measured.midpoint_s
+                    for frame in self._pending
+                ):
+                    # The rolling map can still accept these spokes. This turn's
+                    # diagnostic evidence closes at the measured revolution.
+                    self._turn_evidence_truncated = True
                 self._finish_turn_diagnostics()
                 self._clock_closed_turn_s = measured.midpoint_s
                 return self._latest_complete_turn
             return None
+
+    def add_heading_sample(self, sample: HeadingSample | Mapping[str, Any]) -> None:
+        """Accept measured vessel heading without opening an external adapter."""
+        if not self._heading_compensation_enabled:
+            return
+        measured = sample if isinstance(sample, HeadingSample) else HeadingSample(
+            float(sample["host_monotonic_s"]), float(sample["heading_deg"]),
+            sample.get("source", "imu_gnss"),
+        )
+        with self._lock:
+            try:
+                self._heading_history.append(measured)
+            except ValueError:
+                reason = "non_monotonic_heading"
+                self._heading_history.clear()
+                self._clear_map(reason, measured.host_monotonic_s, keep_encoder_history=True)
+                self._latest_complete_turn = None
+                self._last_frame_status = reason
+                if not self._pending:
+                    self._rejected[reason] += 1
+                while self._pending:
+                    self._reject_frame_clock(self._pending.popleft(), reason)
+                return
+            self._process_pending(measured.host_monotonic_s)
 
     def add_frame(self, frame: Mapping[str, Any]) -> None:
         payload = dict(frame)
@@ -549,7 +606,7 @@ class LiveScanAssembler:
                 self._rejected["pending_overflow"] += 1
                 self._last_frame_status = "pending_overflow"
                 self._append_event(self._event(dropped, "pending_overflow"))
-            self._process_pending()
+            self._process_pending(frame_time)
 
     def drain_events(self) -> list[dict[str, Any]]:
         """Return completed per-frame decisions once for capture diagnostics."""
@@ -587,15 +644,17 @@ class LiveScanAssembler:
             **self._quality,
             "stale_after_s": self._stale_after_s,
             **self.clock_metadata(),
-            "pose_compensated": False,
+            **self._heading_metadata(registration),
         }
 
-    def _process_pending(self) -> None:
+    def _process_pending(self, now_monotonic_s: float) -> None:
         if len(self._samples) < 2:
             return
         if self._uses_clock_brackets and not self._clock_brackets:
             return
         latest_before, latest_after = self._samples
+        now = max(now_monotonic_s, latest_after.query_completed_monotonic_s)
+        latest_heading = self._heading_history.latest
         remaining: deque[dict[str, Any]] = deque()
         while self._pending:
             frame = self._pending.popleft()
@@ -612,11 +671,12 @@ class LiveScanAssembler:
                 remaining.append(frame)
                 continue
             before, after, progress_at_after = latest_before, latest_after, self._cumulative_angle_deg
-            if self._uses_clock_brackets:
+            if self._clock_brackets:
                 before, after, progress_at_after = next(
                     (bracket for bracket in reversed(self._clock_brackets)
                      if bracket[0].midpoint_s <= frame_time <= bracket[1].midpoint_s),
-                    self._clock_brackets[0],
+                    self._clock_brackets[0] if self._uses_clock_brackets
+                    else (before, after, progress_at_after),
                 )
             registration = estimate_frame_yaw(
                 frame_time, before, after,
@@ -625,6 +685,19 @@ class LiveScanAssembler:
                 mounting_yaw_deg=self._mounting_yaw_deg,
                 **self._quality,
             )
+            if self._heading_compensation_enabled and registration.status == "registered":
+                heading, reason = interpolate_heading(
+                    frame_time, self._heading_history, **self._heading_quality,
+                )
+                if (reason == "heading_unbracketed" and latest_heading is not None
+                        and frame_time >= latest_heading.host_monotonic_s):
+                    # The existing heading sample is close enough. Allow a
+                    # bounded wait for a right endpoint on the same timebase.
+                    if now <= host_time + self._heading_quality["max_gap_s"]:
+                        remaining.append(frame)
+                        continue
+                    reason = "heading_stale"
+                registration = apply_heading_compensation(registration, heading, heading_reason=reason)
             self._last_frame_status = registration.status
             self._append_event(self._event(
                 frame, registration.status, registration=registration,
@@ -660,9 +733,11 @@ class LiveScanAssembler:
                     "range_profile": profile,
                     "range_profile_bin_size_m": bin_size,
                     **self.clock_metadata(),
+                    **self._heading_metadata(registration),
                 }))
-                self._turn_spokes.append((float(registration.yaw_deg),
-                                          int(frame.get("frame_num", -1)), host_time))
+                if not self._closed_heading_turn(frame_time):
+                    self._turn_spokes.append((float(registration.yaw_deg),
+                                              int(frame.get("frame_num", -1)), host_time))
                 while len(self._profiles) > self._max_profile_spokes:
                     self._profile_capacity_eviction_progress, _ = self._profiles.popleft()
             self._map_points_count += len(points)
@@ -673,13 +748,15 @@ class LiveScanAssembler:
                 self._map_points_count -= len(old_points)
                 self._map_truncated = True
             self._registered_frames += 1
-            self._last_yaw_deg = registration.yaw_deg
+            self._last_registration = registration
             self._discontinuity_reason = None
         self._pending = remaining
 
     def snapshot(self, *, now_monotonic_s: float) -> dict[str, Any]:
         now = float(now_monotonic_s)
         with self._lock:
+            if self._heading_compensation_enabled and self._pending:
+                self._process_pending(now)
             stale = (self._last_sample_midpoint_s is None or
                      now - self._last_sample_midpoint_s > self._stale_after_s)
             if stale and (self._registered or self._profiles):
@@ -720,13 +797,13 @@ class LiveScanAssembler:
                 "coverage": coverage,
                 "latest_complete_turn": self._latest_complete_turn,
                 "last_frame_status": self._last_frame_status,
-                "last_yaw_deg": self._last_yaw_deg,
+                "last_yaw_deg": self._last_registration.yaw_deg if self._last_registration else None,
                 "last_sample_age_ms": (
                     None if self._last_sample_midpoint_s is None
                     else round(max(0.0, now - self._last_sample_midpoint_s) * 1000)
                 ),
                 **self.clock_metadata(),
-                "pose_compensated": False,
+                **self._heading_metadata(self._last_registration),
                 "experimental_frame_period_ms": self.experimental_frame_period_ms,
                 "azimuth_source": "qd4310_usb_status_interpolated",
             }

@@ -34,7 +34,7 @@ from tools.camera.camera_capture import CameraFrameBuffer, CameraRuntime
 from tools.camera.camera_config import load_camera_config
 from tools.camera.camera_http import CameraHttpServer
 from tools.fusion.calibration import CalibrationError, load_calibration
-from tools.fusion.projection import project_radar_point
+from tools.fusion.projection import fresh_turntable_yaw, project_intensity_tracks, project_radar_point
 from qd4310_motor import (
     Qd4310Motor, list_qdrive_ports, next_status_poll, status_poll_period_ns,
     validate_direction, validate_rpm,
@@ -214,27 +214,41 @@ def load_camera_calibration(path):
     return active_camera_calibration
 
 
-def camera_projection_metadata(frame):
+def camera_projection_metadata(frame, *, intensity_tracks=None):
+    """Project point detections and externally supplied intensity tracks for one frame."""
+    tracks = frame.get("intensity_tracks") if intensity_tracks is None else intensity_tracks
+    tracks = tracks if isinstance(tracks, (list, tuple)) else ()
     calibration = active_camera_calibration
+    metadata = {
+        "calibration_id": active_calibration_id if calibration is not None else None,
+        "calibration_schema_version": 1 if calibration is not None else None,
+        "points": [], "tracks": [], "input_tracks": len(tracks), "skipped_tracks": len(tracks),
+    }
     if calibration is None:
-        return {"status": "unavailable", "reason": "calibration_not_loaded", "calibration_id": None, "calibration_schema_version": None, "points": []}
+        return dict(metadata, status="unavailable", reason="calibration_not_loaded")
     sync = frame.get("camera_sync") or {}
     if sync.get("status") != "matched":
-        return {"status": "suppressed", "reason": "camera_sync_not_matched", "calibration_id": active_calibration_id, "calibration_schema_version": 1, "points": []}
-    pose_data = frame.get("sensor_pose") or {}
-    if calibration.mount_mode == "fixed_camera" and (pose_data.get("status") != "fresh" or float(pose_data.get("pose_age_ms", 999)) > 100):
-        return {"status": "suppressed", "reason": "fixed_camera_pose_stale", "calibration_id": active_calibration_id, "calibration_schema_version": 1, "points": []}
+        return dict(metadata, status="suppressed", reason="camera_sync_not_matched")
+    pose = None
+    if calibration.mount_mode == "fixed_camera":
+        yaw = fresh_turntable_yaw(frame.get("sensor_pose"))
+        if yaw is None:
+            return dict(metadata, status="suppressed", reason="fixed_camera_pose_stale")
+        pose = SimpleNamespace(yaw_deg=yaw)
     config = camera_services.get("config")
     if config is not None and (config.width != calibration.image_width or config.height != calibration.image_height):
-        return {"status": "suppressed", "reason": "camera_image_size_mismatch", "calibration_id": active_calibration_id, "calibration_schema_version": 1, "points": []}
-    pose = SimpleNamespace(**pose_data) if pose_data else None
+        return dict(metadata, status="suppressed", reason="camera_image_size_mismatch")
     projected = []
     for point in frame.get("points", []):
         result = project_radar_point((float(point.get("x", 0)), float(point.get("y", 0)), float(point.get("z", 0))), calibration, pose, clip_to_image=True)
         if result is not None:
             u, v, depth = result
             projected.append({"u": u, "v": v, "depth_m": depth, "range_m": math.sqrt(float(point.get("x", 0)) ** 2 + float(point.get("y", 0)) ** 2 + float(point.get("z", 0)) ** 2), "velocity_mps": point.get("v"), "power": point.get("snr")})
-    return {"status": "valid", "reason": None, "calibration_id": active_calibration_id, "calibration_schema_version": 1, "rms_reprojection_error_px": calibration.rms_reprojection_error_px, "points": projected, "input_points": len(frame.get("points", []))}
+    projected_tracks = project_intensity_tracks(frame, tracks, calibration)
+    return dict(metadata, status="valid", reason=None,
+                rms_reprojection_error_px=calibration.rms_reprojection_error_px,
+                points=projected, input_points=len(frame.get("points", [])),
+                tracks=projected_tracks, skipped_tracks=len(tracks) - len(projected_tracks))
 
 gimbal_scan = {
     "enabled": False,
@@ -295,6 +309,9 @@ gimbal_scan = {
         "registration_clock_mode": None,
         "registration_rf_latency_s": 0.0,
         "registration_rf_time_calibrated": False,
+        "registration_heading_compensation_enabled": False,
+        "registration_heading_max_gap_s": 0.2,
+        "registration_heading_max_step_deg": 45.0,
         "encoder_direction_detected": None,
         "encoder_direction_verified": False,
         "encoder_direction_observed_travel_deg": 0.0,
@@ -977,6 +994,9 @@ def _make_live_scan_assembler(config):
         clock_mode=clock_mode,
         rf_latency_s=float(config.get("registration_rf_latency_s", 0.0)),
         rf_time_calibrated=config.get("registration_rf_time_calibrated", False),
+        heading_compensation_enabled=config.get("registration_heading_compensation_enabled", False),
+        heading_max_gap_s=float(config.get("registration_heading_max_gap_s", 0.2)),
+        heading_max_step_deg=float(config.get("registration_heading_max_step_deg", 45.0)),
     )
 
 
@@ -1018,6 +1038,14 @@ def add_live_radar_frame(frame):
         _record_live_registration_events(assembler)
 
 
+def add_live_heading_sample(sample):
+    """Forward a timestamped external heading to the active live assembler."""
+    assembler = live_scan_assembler
+    if assembler is not None:
+        assembler.add_heading_sample(sample)
+        _record_live_registration_events(assembler)
+
+
 def _record_live_registration_events(assembler):
     _record_live_map_resets(assembler)
     for event in assembler.drain_events():
@@ -1037,9 +1065,10 @@ def get_live_scan_snapshot():
             "pending_frames": 0, "rejected_frames": {},
             "time_basis": HOST_PARSE_CLOCK, "rf_latency_s": 0.0,
             "rf_time_calibrated": False, "pose_compensated": False,
+            "heading_compensation_enabled": False, "turntable_yaw_deg": None, "heading_deg": None,
         }
     snapshot = assembler.snapshot(now_monotonic_s=time.monotonic())
-    _record_live_map_resets(assembler)
+    _record_live_registration_events(assembler)
     return snapshot
 
 

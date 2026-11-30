@@ -27,6 +27,113 @@ def frame(number, when, point=None):
 
 
 class LiveScanAssemblerTests(unittest.TestCase):
+    def test_heading_wait_keeps_encoder_bracket_and_stationary_world_bearing(self):
+        from scan_registration import HeadingSample
+
+        scan = LiveScanAssembler(direction=1, zero_deg=0, mounting_yaw_deg=0,
+                                 mounting_roll_deg=0, heading_compensation_enabled=True)
+        scan.add_heading_sample(HeadingSample(1.0, 10))
+        scan.add_motor_sample(sample(1.0, 20))
+        scan.add_frame(dict(frame(10, 1.01), range_profile=[10]))
+        scan.add_motor_sample(sample(1.02, 24))
+        self.assertEqual(scan.snapshot(now_monotonic_s=1.02)["pending_frames"], 1)
+        self.assertEqual(scan.drain_events(), [])
+        scan.add_motor_sample(sample(1.04, 28))
+        scan.add_frame(dict(frame(11, 1.03), range_profile=[20]))
+        scan.add_heading_sample({"host_monotonic_s": 1.04, "heading_deg": 2})
+
+        events = scan.drain_events()
+        spokes = scan.profile_delta(None, 0)["spokes"]
+        snapshot = scan.snapshot(now_monotonic_s=1.04)
+        for rows in (events, spokes):
+            self.assertEqual([row["frame_num"] for row in rows], [10, 11])
+            for row, turntable, heading in zip(rows, (22, 26), (8, 4)):
+                self.assertAlmostEqual(row["yaw_deg"], 30)
+                self.assertAlmostEqual(row["turntable_yaw_deg"], turntable)
+                self.assertAlmostEqual(row["heading_deg"], heading)
+                self.assertTrue(row["pose_compensated"])
+                self.assertTrue(row["heading_compensation_enabled"])
+        self.assertTrue(snapshot["pose_compensated"])
+        self.assertAlmostEqual(snapshot["turntable_yaw_deg"], 26)
+        self.assertAlmostEqual(snapshot["heading_deg"], 4)
+        for point in snapshot["points"]:
+            self.assertAlmostEqual(point["x"], -0.5)
+            self.assertAlmostEqual(point["y"], math.sqrt(3) / 2)
+
+        scan.add_frame(dict(frame(12, 1.05), range_profile=[30]))
+        scan.add_motor_sample(sample(1.06, 32))
+        self.assertEqual(scan.snapshot(now_monotonic_s=1.06)["pending_frames"], 1)
+        scan.add_heading_sample(HeadingSample(1.04, 90))
+        reset, = scan.drain_map_resets()
+        rejected, = scan.drain_events()
+        self.assertEqual(reset["reason"], "non_monotonic_heading")
+        self.assertEqual(rejected["status"], "non_monotonic_heading")
+        self.assertEqual(scan.profile_delta(None, 0)["spokes"], [])
+        snapshot = scan.snapshot(now_monotonic_s=1.06)
+        self.assertEqual(snapshot["points"], [])
+        self.assertEqual(snapshot["pending_frames"], 0)
+        self.assertEqual(snapshot["rejected_frames"]["non_monotonic_heading"], 1)
+        self.assertFalse(snapshot["pose_compensated"])
+
+    def test_live_heading_rejects_missing_stale_gap_and_jump(self):
+        cases = (
+            ((), "heading_unavailable"),
+            (((0.5, 0),), "heading_stale"),
+            (((1.0, 0),), "heading_stale"),  # Pending until the deadline.
+            (((0.9, 0), (1.2, 1)), "heading_sample_gap"),
+            (((1.0, 0), (1.02, 80)), "heading_step_exceeded"),
+        )
+        for headings, reason in cases:
+            with self.subTest(headings=headings):
+                scan = LiveScanAssembler(direction=1, zero_deg=0, mounting_yaw_deg=0,
+                                         mounting_roll_deg=0, heading_compensation_enabled=True)
+                for stamp, angle in headings:
+                    scan.add_heading_sample({"host_monotonic_s": stamp, "heading_deg": angle})
+                scan.add_motor_sample(sample(1.0, 0))
+                scan.add_frame(dict(frame(1, 1.01), range_profile=[10]))
+                scan.add_motor_sample(sample(1.02, 4))
+                snapshot = scan.snapshot(now_monotonic_s=1.25)
+                event, = scan.drain_events()
+                self.assertEqual(event["status"], reason)
+                self.assertIsNone(event["yaw_deg"])
+                self.assertFalse(event["pose_compensated"])
+                self.assertEqual(snapshot["points"], [])
+                self.assertEqual(snapshot["pending_frames"], 0)
+                self.assertEqual(scan.profile_delta(None, 0)["spokes"], [])
+
+    def test_late_heading_spoke_is_not_counted_in_the_next_measured_turn(self):
+        scan = LiveScanAssembler(direction=1, zero_deg=0, mounting_yaw_deg=0,
+                                 mounting_roll_deg=0, heading_compensation_enabled=True)
+        for n in range(60):
+            scan.add_motor_sample(sample(1 + n * 0.02, n * 6 % 360))
+        scan.add_heading_sample({"host_monotonic_s": 2.18, "heading_deg": 0})
+        scan.add_frame(dict(frame(1, 2.19), range_profile=[10]))
+        turn = scan.add_motor_sample(sample(2.20, 0))
+        self.assertTrue(turn["max_gap_evidence"]["evidence_truncated"])
+        scan.add_heading_sample({"host_monotonic_s": 2.23, "heading_deg": 0})
+        scan.add_frame(dict(frame(2, 2.21), range_profile=[20]))
+        for n in range(61, 121):
+            turn = scan.add_motor_sample(sample(1 + n * 0.02, n * 6 % 360))
+        self.assertEqual([row["status"] for row in scan.drain_events()], ["registered", "registered"])
+        self.assertEqual(turn["valid_tlv2_spokes"], 1)
+        self.assertEqual(turn["first_frame_num"], 2)
+
+    def test_heading_samples_do_not_change_default_registration(self):
+        scan = LiveScanAssembler(direction=1, zero_deg=0, mounting_yaw_deg=0, mounting_roll_deg=0)
+        for stamp in (1.0, 1.02, 1.0):
+            scan.add_heading_sample({"host_monotonic_s": stamp, "heading_deg": 56})
+        scan.add_motor_sample(sample(1.0, 20))
+        scan.add_frame(dict(frame(1, 1.01), range_profile=[10]))
+        scan.add_motor_sample(sample(1.02, 24))
+        event, = scan.drain_events()
+        self.assertAlmostEqual(event["yaw_deg"], 22)
+        for row in (event, scan.profile_delta(None, 0)["spokes"][0],
+                    scan.snapshot(now_monotonic_s=1.02)):
+            self.assertFalse(row["pose_compensated"])
+            self.assertFalse(row["heading_compensation_enabled"])
+            self.assertIsNone(row["heading_deg"])
+        self.assertEqual(scan.drain_map_resets(), [])
+
     def test_rf_latency_uses_older_brackets_in_each_clock_mode(self):
         for mode, period in (("host_packet_parse_monotonic", None),
                              ("frame_counter_x_cfg_period_estimate_only", 20),

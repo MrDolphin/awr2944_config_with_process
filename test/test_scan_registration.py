@@ -9,6 +9,58 @@ from scan_registration import (
 
 
 class ScanRegistrationTests(unittest.TestCase):
+    def test_heading_interpolates_short_arc_and_checks_quality(self):
+        from scan_registration import HeadingHistory, HeadingSample, interpolate_heading
+
+        history = HeadingHistory(capacity=2)
+        self.assertEqual(interpolate_heading(1.0, history), (None, "heading_unavailable"))
+        history.append(HeadingSample(1.0, 359.0))
+        self.assertEqual(interpolate_heading(1.01, history), (None, "heading_unbracketed"))
+        history.append(HeadingSample(1.125, 1.0))
+        self.assertEqual(interpolate_heading(1.0625, history), (0.0, None))
+        self.assertEqual(interpolate_heading(1.125, history), (1.0, None))
+        self.assertEqual(interpolate_heading(0.99, history), (None, "heading_unbracketed"))
+        self.assertEqual(interpolate_heading(2.0, history), (None, "heading_stale"))
+        self.assertEqual(interpolate_heading(1.0625, history, max_gap_s=0.1),
+                         (None, "heading_sample_gap"))
+        history.append(HeadingSample(1.25, 60.0))
+        self.assertEqual(tuple(sample.heading_deg for sample in history), (1.0, 60.0))
+        self.assertEqual(interpolate_heading(1.2, history), (None, "heading_step_exceeded"))
+        with self.assertRaises(ValueError):
+            history.append(HeadingSample(1.25, 10.0))
+        for stamp, angle, source in ((float("inf"), 0, "imu"), (1, float("nan"), "imu"),
+                                     (1, 0, " ")):
+            with self.subTest(stamp=stamp, angle=angle, source=source), self.assertRaises(ValueError):
+                HeadingSample(stamp, angle, source)
+        history.clear()
+        self.assertEqual(tuple(history), ())
+        history.append(HeadingSample(1.0, 1.0))
+        history.append(HeadingSample(1.125, 359.0))
+        self.assertEqual(interpolate_heading(1.0625, history), (0.0, None))
+
+    def test_heading_compensation_preserves_encoder_quality_and_default_behavior(self):
+        from scan_registration import apply_heading_compensation
+
+        args = (1.02, AngleSample(1, 1, 20), AngleSample(1.04, 1.04, 26))
+        plain = estimate_frame_yaw(*args, direction=1)
+        self.assertEqual(plain.yaw_deg, 23.0)
+        self.assertFalse(plain.pose_compensated)
+        self.assertIsNone(plain.turntable_yaw_deg)
+        self.assertIs(apply_heading_compensation(plain, None), plain)
+        result = estimate_frame_yaw(*args, direction=1, heading_deg=347)
+        self.assertEqual((result.yaw_deg, result.turntable_yaw_deg, result.heading_deg),
+                         (10.0, 23.0, 347.0))
+        self.assertTrue(result.pose_compensated)
+        rejected = apply_heading_compensation(plain, None, heading_reason="heading_stale")
+        self.assertEqual(rejected.status, "heading_stale")
+        self.assertIsNone(rejected.yaw_deg)
+        self.assertFalse(rejected.pose_compensated)
+        self.assertEqual(rejected.sample_gap_s, plain.sample_gap_s)
+        self.assertEqual(estimate_frame_yaw(*args, direction=1, heading_deg=float("nan")).status,
+                         "heading_unavailable")
+        self.assertEqual(estimate_frame_yaw(*args, direction=1, max_span_deg=1, heading_deg=10).status,
+                         "angular_span")
+
     def test_device_clock_fit_uses_wrapped_cycles_and_smooths_host_jitter(self):
         from scan_registration import DeviceCycleClock
 

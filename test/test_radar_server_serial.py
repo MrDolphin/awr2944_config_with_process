@@ -195,6 +195,36 @@ class RadarConfigSerialTests(unittest.IsolatedAsyncioTestCase):
 
 
 class RadarSerialIntegrationTests(unittest.TestCase):
+    def test_live_heading_entry_is_opt_in_and_records_deferred_registration(self):
+        server = importlib.import_module("radar_server")
+        defaults = server.gimbal_scan["config"]
+        self.assertIs(defaults["registration_heading_compensation_enabled"], False)
+        config = dict(defaults, live_registration_enabled=True,
+                      registration_heading_compensation_enabled=True,
+                      registration_heading_max_gap_s=0.12,
+                      registration_heading_max_step_deg=10.0)
+        with patch.object(server, "live_scan_assembler", None), \
+                patch.object(server.pointcloud_recorder, "record_registration_event") as record:
+            server.configure_live_scan(config)
+            server.add_live_heading_sample({"host_monotonic_s": 1.0, "heading_deg": 24})
+            server.add_live_radar_frame({"frame_num": 11, "host_monotonic_s": 1.01, "points": []})
+            for stamp, angle in ((1.0, 20), (1.02, 26)):
+                server.add_live_motor_sample({"query_started_monotonic_s": stamp,
+                                              "query_completed_monotonic_s": stamp, "angle_deg": angle})
+            record.assert_not_called()
+            server.add_live_heading_sample({"host_monotonic_s": 1.02, "heading_deg": 20})
+            event = record.call_args.args[0]
+            self.assertTrue(event["pose_compensated"])
+            self.assertAlmostEqual(event["yaw_deg"], 45.0)
+
+            record.reset_mock()
+            server.add_live_radar_frame({"frame_num": 12, "host_monotonic_s": 1.03, "points": []})
+            server.add_live_motor_sample({"query_started_monotonic_s": 1.04,
+                                          "query_completed_monotonic_s": 1.04, "angle_deg": 30})
+            with patch.object(server.time, "monotonic", return_value=1.16):
+                server.get_live_scan_snapshot()
+            self.assertEqual(record.call_args.args[0]["status"], "heading_stale")
+
     @staticmethod
     def packet(frame_num, payload=b"", *, tlv_count=0, object_count=0, declared_length=None):
         return struct.pack(
@@ -388,6 +418,59 @@ class CameraServiceLifecycleTests(unittest.TestCase):
 
     def tearDown(self):
         self.server.stop_camera_services()
+
+    def test_intensity_tracks_share_point_gates_and_use_the_correct_scan_coordinates(self):
+        from dataclasses import replace
+        from polar_target_tracker import PolarTrack
+
+        track = PolarTrack(track_id=3, status="confirmed", units="m", x=-1, y=4,
+                           vx=0, vy=2, range_val=4.1, range_m=4.1, azimuth_deg=14,
+                           speed=2, heading_deg=0, peak_scr_db=11, area_m2=0.5,
+                           cell_count=5, hits=3, age=3, missed=0, hit_history=(True,) * 3,
+                           range_min_bin=3, range_max_bin=5, azimuth_start_deg=13,
+                           azimuth_span_deg=2, trail=())
+        calibration = RadarCameraCalibration(
+            64, 48, 40.0, 40.0, 32.0, 24.0, (0, 0, 0, 0, 0),
+            ((1, 0, 0), (0, 0, -1), (0, 1, 0)), (0, 0, 0), "fixed_camera", 1.0,
+        )
+        pose = {"status": "fresh", "yaw_deg": 90, "pitch_deg": 0, "roll_deg": 0, "pose_age_ms": 10}
+        frame = {"points": [{"x": 4, "y": 0, "z": 0}], "camera_sync": {"status": "matched"},
+                 "sensor_pose": pose, "intensity_tracks": [track]}
+        project = self.server.camera_projection_metadata
+        with patch.object(self.server, "active_camera_calibration", None):
+            self.assertEqual(project(frame)["reason"], "calibration_not_loaded")
+            self.assertEqual(project(frame)["tracks"], [])
+        with patch.object(self.server, "active_camera_calibration", calibration):
+            valid = project(frame, intensity_tracks=[track, replace(track, status="tentative").to_dict(),
+                                                     replace(track, units="bin"), replace(track, x=float("inf"))])
+            self.assertEqual((valid["input_tracks"], valid["skipped_tracks"]), (4, 3))
+            self.assertEqual(len(valid["points"]), 1)
+            self.assertEqual(valid["tracks"], [{"track_id": 3, "u": 22.0, "v": 24.0, "depth_m": 4.0,
+                                                "range_m": 4.1, "azimuth_deg": 14, "speed_mps": 2,
+                                                "peak_scr_db": 11, "area_m2": 0.5, "elevation_assumed_m": 0.0,
+                                                "source": "polar_intensity_track"}])
+            self.assertEqual(project(frame, intensity_tracks=[])["tracks"], [])
+            for options, reason in (({"camera_sync": {"status": "stale"}}, "camera_sync_not_matched"),
+                                    ({"sensor_pose": dict(pose, pose_age_ms=101)}, "fixed_camera_pose_stale")):
+                rejected = project(dict(frame, **options))
+                self.assertEqual((rejected["reason"], rejected["points"], rejected["tracks"]), (reason, [], []))
+            with patch.dict(self.server.camera_services, {"config": types.SimpleNamespace(width=128, height=48)}):
+                rejected = project(frame)
+                self.assertEqual((rejected["reason"], rejected["points"], rejected["tracks"]),
+                                 ("camera_image_size_mismatch", [], []))
+            world = dict(frame, pose_compensated=True, intensity_tracks=[replace(track, x=-4, y=-1).to_dict()])
+            self.assertEqual(project(world)["tracks"], [])
+            self.assertEqual(project(dict(world, heading_deg=90, heading_status="stale"))["tracks"], [])
+            self.assertAlmostEqual(project(dict(world, heading_deg=90))["tracks"][0]["u"], 22.0)
+
+        with patch.object(self.server, "active_camera_calibration", replace(calibration, mount_mode="co_rotating")):
+            body = dict(frame, intensity_tracks=[replace(track, x=-4, y=1)])
+            self.assertAlmostEqual(project(body)["tracks"][0]["u"], 42.0)
+            self.assertEqual(project(dict(body, sensor_pose=None))["tracks"], [])
+            self.assertEqual(project(dict(body, sensor_pose=dict(pose, yaw_deg=float("nan"))))["tracks"], [])
+            world = dict(frame, heading_deg=90, pose_compensated=True,
+                         intensity_tracks=[replace(track, x=-1, y=-4)])
+            self.assertAlmostEqual(project(world)["tracks"][0]["u"], 42.0)
 
     def test_measured_pose_metadata_uses_receive_time_and_stale_threshold(self):
         self.server.sensor_pose_history = SensorPoseHistory()

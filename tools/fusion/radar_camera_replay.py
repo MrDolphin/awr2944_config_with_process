@@ -17,7 +17,7 @@ from types import SimpleNamespace
 from radar_camera_sync import match_camera_frame
 from tools.camera.camera_capture import CameraFrame, CameraFrameBuffer
 from .calibration import CalibrationError, load_calibration
-from .projection import project_radar_point
+from .projection import fresh_turntable_yaw, project_intensity_tracks, project_radar_point
 
 
 MAX_ROWS = 200
@@ -133,30 +133,30 @@ def _jpeg(session, frame_id):
 
 def _project(row, frame, cal, calibration_id, calibration_state, image):
     if row["status"] != "matched":
-        return [], "pair_not_matched"
+        return [], [], "pair_not_matched"
     if cal is None:
-        return [], calibration_state
+        return [], [], calibration_state
     if image[1:] != (cal.image_width, cal.image_height):
-        return [], "image_size_mismatch"
+        return [], [], "image_size_mismatch"
     recorded = frame.get("camera_projection")
     if isinstance(recorded, dict) and recorded.get("calibration_id") not in (None, calibration_id):
-        return [], "recorded_calibration_mismatch"
+        return [], [], "recorded_calibration_mismatch"
     pose = None
     if cal.mount_mode == "fixed_camera":
         data = frame.get("sensor_pose")
-        if not isinstance(data, dict) or data.get("status") != "fresh":
-            return [], "fixed_camera_pose_unusable"
-        yaw, pitch, roll, age = (_finite(data.get(key)) for key in ("yaw_deg", "pitch_deg", "roll_deg", "pose_age_ms"))
+        yaw = fresh_turntable_yaw(data)
         # The existing fixed-camera pinhole projection supports yaw only.
-        if yaw is None or pitch != 0 or roll != 0 or age is None or not 0 <= age <= 100:
-            return [], "fixed_camera_pose_unusable"
+        if yaw is None or any(_finite(data.get(axis)) != 0 for axis in ("pitch_deg", "roll_deg")):
+            return [], [], "fixed_camera_pose_unusable"
         pose = SimpleNamespace(yaw_deg=yaw)
     projected = []
     for point in row["radar_points_m"]:
         result = project_radar_point(point, cal, pose, clip_to_image=True)
         if result is not None and all(math.isfinite(value) for value in result):
             projected.append(list(result[:2]))
-    return projected, "available"
+    tracks = frame.get("intensity_tracks")
+    projected_tracks = project_intensity_tracks(frame, tracks, cal) if isinstance(tracks, list) else []
+    return projected, projected_tracks, "available"
 
 
 def export_session(session_dir: Path, output_dir: Path, *, calibration_path: Path | None = None,
@@ -256,7 +256,7 @@ def export_session(session_dir: Path, output_dir: Path, *, calibration_path: Pat
                     image, row["status"] = image_cache[cid]
                     if image is not None:
                         row["image_id"], row["image_size"] = cid, list(image[1:])
-            row["projected"], row["projection_reason"] = _project(
+            row["projected"], row["projected_tracks"], row["projection_reason"] = _project(
                 row, frame, cal, calibration_id, calibration_state, image)
             frames.append(row)
     if not frames:
