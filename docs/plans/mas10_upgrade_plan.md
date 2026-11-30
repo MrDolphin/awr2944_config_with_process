@@ -107,10 +107,10 @@
   - **回归命令**：使用 `.venv\Scripts\python.exe -B -m unittest discover -s test -p <文件名> -v` 分别运行 `test_scan_registration.py`、`test_live_scan.py`、`test_radar_camera_replay.py`、`test_radar_camera_projection.py`、`test_sensor_pose.py`、`test_polar_target_tracker.py`、`test_radar_server_serial.py`，共 97 项通过。全量 562 项中 560 项通过，2 项因 Windows 符号链接权限跳过，耗时 194.010 s。
   - **硬件验收**：真实 IMU/GNSS 数据接入、航向时标与现场相机投影精度待实机核验。
 
-- [ ] **P4.3 AWR2944P 板端 1D Range FFT + 4RX 相干合成 + J9 `RPF1` 固件规格与 C 补丁草案**
-  - **目标文件**：新增 `docs/plans/awr2944p_1d_fft_j9_rpf1_firmware_spec.md` 及参考补丁源码目录（若无法在本机完成 TI MCU+ SDK 交叉编译，必须在文档明确标注交叉编译环境依赖）
-  - **实施内容**：给出 TI `mmwave_mcuplus_sdk` `mmw_demo` 的精确修改方案：保留 1D HWA Range FFT（或跨多普勒最大能量投影）与 4RX 相干合成，通过 J9 千兆以太网按 `RPF1` 帧格式输出 400–800 条/s 剖面并附带硬件单调时钟戳；交叉编译、烧录与实机测试划归硬件验收门。
-  - **验收命令**：核对规格文档与 `profile_stream.py` 字段字节序/CRC 合同一致性检查测试。
+- [x] **P4.3 AWR2944P 板端 1D Range FFT + 4RX 相干合成 + J9 `RPF1` 固件规格与 C 补丁草案（`26e2829`）**
+  - [固件规格](awr2944p_1d_fft_j9_rpf1_firmware_spec.md)与[参考 C 源码](../../firmware/awr2944p_rpf1_patch/README.md)覆盖 TI mmw_demo 的轻帧和短 Doppler 投影、4RX Q15 复权值与 Q9 量化、RTI 时标、L3 乒乓和 J9 TCP。设计目标为 400–800 条/s。
+  - 使用 `.venv\Scripts\python.exe -B -m unittest discover -s test -p <文件名> -v` 分别运行 `test_rpf1_firmware_contract.py`、`test_profile_stream.py`、`test_tcp_rpf1_source.py`，共 21 项通过。72 字节黄金报文与 Python 编码逐字节一致，CRC32 为 `0xA870E656`，单比特翻转被拒绝。主机回环收到 480／480 条 512 格剖面，解析错误为 0。全量离线回归共 567 项，565 项通过、2 项跳过，耗时 161.793 s。
+  - 交叉编译、烧录、板端 C 编码及 J9 吞吐与采集时标实测均归入 H3。
 
 ---
 
@@ -118,4 +118,4 @@
 
 - [ ] **H1 O04 成对实录闭环**：同设置、同扇区、带可靠方位的有角反/无角反成对录制（通过 `tools.preflight_tlv2_pair`）。
 - [ ] **H2 CW/CCW 延迟与透镜/TX 方向图实测**：CW/CCW 30 rpm 双向扫描标定 `rf_latency_s`；`txMask = 1 / 13 / 15` 与加/去透镜 1 rpm 方向图实测；`rf_test_coupons.stl` 雷达罩透波衰减实测。
-- [ ] **H3 200 Hz 串口/J9 实机极限压力与水上 200 m 实测**：验证实机点云并发带宽、固件烧录吞吐、高速机械稳定性与实际水面浮标/小艇 `P_D`/`P_FA` 统计。
+- [ ] **H3 200 Hz 串口/J9 实机极限压力与水上 200 m 实测**：交叉编译并烧录 P4.3 草案集成固件，逐字节核验板端黄金报文，验证 J9 在 400–800 条/s 目标下的吞吐、序号连续性和采集时标。验证实机点云并发带宽、高速机械稳定性与实际水面浮标/小艇 `P_D`/`P_FA` 统计。
