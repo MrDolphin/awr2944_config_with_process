@@ -57,10 +57,12 @@
   - 使用 `.venv\Scripts\python.exe -B -m unittest discover -s test -p <测试文件> -v` 完成五组离线回归，共 187 项通过。配准 39 项（`test_live_scan.py`），服务端串口和推流 18 项（`test_radar_server_serial.py`），电机协议与服务模式 38 项（`test_qd4310_motor.py`），回放 11 项（`test_radar_replay.py`），网页全量 81 项（`test_radar_app.py`）。
   - 本机无头 Chrome 使用 1024 × 512 像素画布和 1024 条方位线 × 512 格合成输入。首次绘制 19.6 ms，之后 20 次旋转重绘中位数 4.7 ms、最大 8.0 ms，像素查表总共构建 1 次。全部验收使用离线夹具。
 
-- [ ] **P2.2 固定 dB 动态范围窗 + 2D 极坐标 OS-CFAR 红绿叠加 + 跨圈平滑 + 实验性方位锐化**
-  - **目标文件**：新增 `polar_intensity_dsp.py`、更新 `radar_app.html`、新增 `test/test_polar_intensity_dsp.py`
-  - **实施内容**：实现纯 Python 信号处理模块（TI Q9 对数计数转相对 dB、带保护单元的极坐标距离-方位 OS-CFAR、跨圈指数平滑、基于实测 `PSF(Δθ)` 的截断 Richardson-Lucy 实验性方位锐化）；在前端提供固定 dB 增益/动态窗（取代跨 360° 浮动中位数扣除）以及“原始强度（绿）+ OS-CFAR 门限/检出（红/黄）”分层视图，不修改原始数据。
+- [x] **P2.2 固定 dB 动态范围窗 + 2D 极坐标 OS-CFAR 红绿叠加 + 跨圈平滑 + 实验性方位锐化**（`0a085a6`）
+  - **目标文件**：新增 `polar_intensity_dsp.py` 和 `test/test_polar_intensity_dsp.py`，更新 `radar_app.html` 和 `test/test_radar_app.py`。
+  - **实施内容**：Python 支持 TI Q9 转相对 dB、固定动态窗、带保护单元的 2D 极坐标 OS-CFAR、按扫描代际重置的跨圈指数平滑，以及读取 PSF JSON 的截断 Richardson–Lucy 方位锐化。实时和历史 TLV2 PPI 新增可选的 35–75 dB 相对窗及红／黄检出叠加，默认使用背景扣除且叠加关闭。检出基于原始距离格，排除盲区且参考窗不跨未采样缺口。网页回归验证了原始剖面引用与样本值不变。
   - **验收命令**：`.venv\Scripts\python.exe -B -m unittest discover -s test -p test_polar_intensity_dsp.py -v` 与 `test_radar_app.py`。
+  - **离线验收**：代码提交前，Python 11 项（0.421 秒）和网页全量 84 项（136.080 秒）均通过。浏览器合成输入核对了固定窗亮度独立性、红／黄像素、盲区、透明缺口、历史回放，以及与 Python 的数学一致性。
+  - **合成夹具测量**：1024 × 512 网格的 Python OS-CFAR 连跑三次耗时 0.383–0.407 秒。使用合成 PSF 迭代 20 次，双目标谷深从 0.17 dB 提高到 2.30 dB，单目标 3 dB 宽度从 7 格缩到 3 格，恢复前后总功率差在 1.5% 以内。现场 PSF 采集和标定由 P2.4 及后续实测验证。
 
 - [ ] **P2.3 强度检出 → 聚类 → 多目标连续跟踪闭环**
   - **目标文件**：新增 `polar_target_tracker.py`、更新 `radar_app.html`、新增 `test/test_polar_target_tracker.py`
