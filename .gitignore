@@ -41,4 +41,5 @@ docs/*.docx
 # 硬件结构生成的二进制模型/预览图与外设资料图（保留 .py/.json 源码）
 hardware/**/*.stl
 hardware/**/*.png
+hardware/**/*.step
 information/

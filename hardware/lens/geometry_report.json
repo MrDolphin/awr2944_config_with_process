@@ -1,0 +1,329 @@
+{
+  "frequency_ghz": 77.0,
+  "free_space_wavelength_mm": 3.893408545,
+  "feed_y_mm": -4.0,
+  "antenna_phase_center_z_mm": 98.0,
+  "optical_model": {
+    "ray_plane": "meridional focusing plane at design focus (Y offset 0 mm)",
+    "beamwidth": "full half-power width from scalar cosine-tapered aperture field",
+    "depth_of_focus": "paraxial quarter-wave edge-to-center path error, plus/minus 2 lambda (f/D)^2"
+  },
+  "radome": {
+    "source": "hardware/radome/generate_radome.py: full-wave dome_locked",
+    "inner_diameter_mm": 210.0,
+    "locked_dome_z_lift_mm": 10.0,
+    "clean_rf_window_z_mm": [
+      30.0,
+      157.7
+    ],
+    "requested_roof_start_r_z_mm": [
+      105.0,
+      157.7
+    ],
+    "locked_inner_roof_start_r_z_mm": [
+      105.0,
+      153.6
+    ],
+    "locked_inner_roof_top_r_z_mm": [
+      11.8,
+      246.8
+    ]
+  },
+  "plans": {
+    "plan_a_vertical_roll90": {
+      "optics": {
+        "focus_axis": "z",
+        "evm_roll_deg": 90,
+        "non_focus_length_mm": 76.0,
+        "refractive_index": 1.442,
+        "aperture_mm": 32.0,
+        "focal_length_mm": 26.0,
+        "f_number": 0.8125,
+        "curved_vertex_y_mm": 22.0,
+        "flat_exit_y_mm": 32.575583817,
+        "max_sag_mm": 8.075583817,
+        "center_thickness_mm": 10.575583817,
+        "edge_thickness_mm": 2.5,
+        "capture_half_angle_deg": 25.15214047,
+        "target_input_half_angle_deg": 30.0,
+        "target_output_half_angle_deg": 8.0,
+        "theoretical_3db_beamwidth_deg": 8.295661632,
+        "depth_of_focus_half_range_mm": 5.14051597,
+        "ray_trace": {
+          "sample_count": 801,
+          "relative_opl_error_upper_bound_mm": 1e-12,
+          "exit_angle_error_upper_bound_rad": 1e-12,
+          "snell_residual_upper_bound": 1e-12
+        }
+      },
+      "mount": {
+        "lens_insertion_open_side": "+Z",
+        "retaining_faces": "left/right cheeks",
+        "focus_axis": "y",
+        "through_slot_axis": "z",
+        "through_slot_profile": "rectangular",
+        "fastener": "M3",
+        "slots": [
+          {
+            "center_xy_mm": [
+              -35.0,
+              11.5
+            ],
+            "opening_width_mm": 3.4,
+            "opening_length_mm": 13.4,
+            "center_travel_mm": 10.0
+          },
+          {
+            "center_xy_mm": [
+              35.0,
+              11.5
+            ],
+            "opening_width_mm": 3.4,
+            "opening_length_mm": 13.4,
+            "center_travel_mm": 10.0
+          }
+        ]
+      },
+      "meshes": {
+        "lens": {
+          "name": "lens",
+          "vertex_count": 644,
+          "triangle_count": 1284,
+          "watertight": true,
+          "boundary_edges": 0,
+          "non_manifold_edges": 0,
+          "non_manifold_vertices": 0,
+          "degenerate_triangles": 0,
+          "min_triangle_area_mm2": 0.25,
+          "volume_mm3": 18421.522450151,
+          "bounds_min_xyz_mm": [
+            -38.0,
+            22.0,
+            82.0
+          ],
+          "bounds_max_xyz_mm": [
+            38.0,
+            32.575583817,
+            114.0
+          ],
+          "dimensions_xyz_mm": [
+            76.0,
+            10.575583817,
+            32.0
+          ],
+          "fits_bambu_p2s_256": true
+        },
+        "focus_mount": {
+          "name": "focus_mount",
+          "vertex_count": 228,
+          "triangle_count": 460,
+          "watertight": true,
+          "boundary_edges": 0,
+          "non_manifold_edges": 0,
+          "non_manifold_vertices": 0,
+          "degenerate_triangles": 0,
+          "min_triangle_area_mm2": 0.09,
+          "volume_mm3": 14754.461034498,
+          "bounds_min_xyz_mm": [
+            -42.0,
+            2.0,
+            77.8
+          ],
+          "bounds_max_xyz_mm": [
+            42.0,
+            34.775583817,
+            114.0
+          ],
+          "dimensions_xyz_mm": [
+            84.0,
+            32.775583817,
+            36.2
+          ],
+          "fits_bambu_p2s_256": true
+        }
+      },
+      "radome_clearance": {
+        "z_bounds_mm": [
+          77.8,
+          114.0
+        ],
+        "within_clean_rf_window": true,
+        "within_radome_cavity_height": true,
+        "positions": [
+          {
+            "focus_offset_mm": -5.0,
+            "min_radial_clearance_mm": 53.516163782,
+            "max_sweep_radius_mm": 51.483836218,
+            "limiting_part": "focus_mount",
+            "zero_interference": true
+          },
+          {
+            "focus_offset_mm": 0.0,
+            "min_radial_clearance_mm": 50.471647468,
+            "max_sweep_radius_mm": 54.528352532,
+            "limiting_part": "focus_mount",
+            "zero_interference": true
+          },
+          {
+            "focus_offset_mm": 5.0,
+            "min_radial_clearance_mm": 47.154541509,
+            "max_sweep_radius_mm": 57.845458491,
+            "limiting_part": "focus_mount",
+            "zero_interference": true
+          }
+        ],
+        "min_radial_clearance_mm": 47.154541509,
+        "max_sweep_radius_mm": 57.845458491,
+        "zero_interference": true
+      }
+    },
+    "plan_b_horizontal_upright": {
+      "optics": {
+        "focus_axis": "x",
+        "evm_roll_deg": 0,
+        "non_focus_length_mm": 56.0,
+        "refractive_index": 1.442,
+        "aperture_mm": 80.0,
+        "focal_length_mm": 60.0,
+        "f_number": 0.75,
+        "curved_vertex_y_mm": 56.0,
+        "flat_exit_y_mm": 79.603168124,
+        "max_sag_mm": 21.103168124,
+        "center_thickness_mm": 23.603168124,
+        "edge_thickness_mm": 2.5,
+        "capture_half_angle_deg": 26.25246824,
+        "target_input_half_angle_deg": 30.0,
+        "target_output_half_angle_deg": 3.2,
+        "theoretical_3db_beamwidth_deg": 3.315829727,
+        "depth_of_focus_half_range_mm": 4.380084614,
+        "ray_trace": {
+          "sample_count": 801,
+          "relative_opl_error_upper_bound_mm": 1e-12,
+          "exit_angle_error_upper_bound_rad": 1e-12,
+          "snell_residual_upper_bound": 1e-12
+        }
+      },
+      "mount": {
+        "lens_insertion_open_side": "+X",
+        "retaining_faces": "top/bottom cheeks",
+        "focus_axis": "y",
+        "through_slot_axis": "z",
+        "through_slot_profile": "rectangular",
+        "fastener": "M3",
+        "slots": [
+          {
+            "center_xy_mm": [
+              -34.0,
+              45.0
+            ],
+            "opening_width_mm": 3.4,
+            "opening_length_mm": 13.4,
+            "center_travel_mm": 10.0
+          },
+          {
+            "center_xy_mm": [
+              34.0,
+              45.0
+            ],
+            "opening_width_mm": 3.4,
+            "opening_length_mm": 13.4,
+            "center_travel_mm": 10.0
+          }
+        ]
+      },
+      "meshes": {
+        "lens": {
+          "name": "lens",
+          "vertex_count": 644,
+          "triangle_count": 1284,
+          "watertight": true,
+          "boundary_edges": 0,
+          "non_manifold_edges": 0,
+          "non_manifold_vertices": 0,
+          "degenerate_triangles": 0,
+          "min_triangle_area_mm2": 0.625,
+          "volume_mm3": 70257.650351409,
+          "bounds_min_xyz_mm": [
+            -40.0,
+            56.0,
+            70.0
+          ],
+          "bounds_max_xyz_mm": [
+            40.0,
+            79.603168124,
+            126.0
+          ],
+          "dimensions_xyz_mm": [
+            80.0,
+            23.603168124,
+            56.0
+          ],
+          "fits_bambu_p2s_256": true
+        },
+        "focus_mount": {
+          "name": "focus_mount",
+          "vertex_count": 250,
+          "triangle_count": 504,
+          "watertight": true,
+          "boundary_edges": 0,
+          "non_manifold_edges": 0,
+          "non_manifold_vertices": 0,
+          "degenerate_triangles": 0,
+          "min_triangle_area_mm2": 1.2,
+          "volume_mm3": 31666.701834025,
+          "bounds_min_xyz_mm": [
+            -44.0,
+            35.0,
+            66.0
+          ],
+          "bounds_max_xyz_mm": [
+            44.0,
+            81.803168124,
+            130.0
+          ],
+          "dimensions_xyz_mm": [
+            88.0,
+            46.803168124,
+            64.0
+          ],
+          "fits_bambu_p2s_256": true
+        }
+      },
+      "radome_clearance": {
+        "z_bounds_mm": [
+          66.0,
+          130.0
+        ],
+        "within_clean_rf_window": true,
+        "within_radome_cavity_height": true,
+        "positions": [
+          {
+            "focus_offset_mm": -5.0,
+            "min_radial_clearance_mm": 16.486008824,
+            "max_sweep_radius_mm": 88.513991176,
+            "limiting_part": "focus_mount",
+            "zero_interference": true
+          },
+          {
+            "focus_offset_mm": 0.0,
+            "min_radial_clearance_mm": 12.114272812,
+            "max_sweep_radius_mm": 92.885727188,
+            "limiting_part": "focus_mount",
+            "zero_interference": true
+          },
+          {
+            "focus_offset_mm": 5.0,
+            "min_radial_clearance_mm": 7.682016069,
+            "max_sweep_radius_mm": 97.317983931,
+            "limiting_part": "focus_mount",
+            "zero_interference": true
+          }
+        ],
+        "min_radial_clearance_mm": 7.682016069,
+        "max_sweep_radius_mm": 97.317983931,
+        "zero_interference": true
+      }
+    }
+  },
+  "verification_scope": "offline ray model, mesh geometry, and radome envelope"
+}
