@@ -583,6 +583,92 @@ class RadarAppTests(unittest.TestCase):
             self.assertTrue(page.evaluate('rangeProfileCanvas.toDataURL() === savedUncalibratedProfile'))
             browser.close()
 
+    def test_ppi_wide_range_preserves_peaks_in_both_bins_without_changing_range_profile(self):
+        from range_profile_axis import range_profile_bin_size_m
+
+        bin_size = range_profile_bin_size_m(
+            'profileCfg 0 77 186 7 57.14 0 0 4 1 656 13349 0 0 158', 512)
+        with sync_playwright() as playwright:
+            browser = self._new_browser(playwright)
+            page = browser.new_page()
+            page.goto((Path(__file__).resolve().parents[1] / 'radar_app.html').as_uri())
+            page.select_option('#ppiViewSelect', 'intensity')
+            result = page.evaluate("""(binSize) => {
+                document.getElementById('ppiViewSelect').value = 'intensity';
+                document.getElementById('ppiContrastMode').value = 'raw';
+                document.getElementById('ppiDisplayRangeSelect').value = '200';
+                document.getElementById('blindZoneInput').value = '0.50';
+                document.getElementById('ppiDisplayThresholdInput').value = '0';
+                document.getElementById('ppiDisplayBrightnessInput').value = '100';
+                const {firstBin, step} = intensityPpiBinWindow(512, binSize, 200, 0.5);
+                const r = Math.min(canvas.width, canvas.height) * 0.46;
+                const cx = canvas.width / 2, cy = canvas.height / 2;
+                const sample = (bin, angle = 0) => {
+                    const theta = angle * Math.PI / 180;
+                    const px = r * bin * binSize / 200;
+                    return ctx.getImageData(Math.round(cx + Math.sin(theta) * px),
+                        Math.round(cy - Math.cos(theta) * px), 1, 1).data[1];
+                };
+                const run = (peakBin, adaptive) => {
+                    const spokes = Array.from({length: adaptive ? 9 : 1}, (_, i) => {
+                        const profile = Array(512).fill(100);
+                        // A stronger but shared peak in the other bin must not erase the nearby residual.
+                        if (adaptive) profile[320] = 6000;
+                        if (i === 0) profile[peakBin] = 5000;
+                        Object.freeze(profile);
+                        return {seq:i + 1, yaw_deg:-i * 2, range_profile:profile, range_profile_bin_size_m:binSize};
+                    });
+                    document.getElementById('ppiContrastMode').value = adaptive ? 'adaptive' : 'raw';
+                    const raw = spokes[0].range_profile;
+                    renderRadarFrame({frame_num:peakBin, points:[], range_profile:raw,
+                        range_profile_bin_size_m:binSize, gimbal_scan:{enabled:true, mode:'qd4310',
+                            intensity_ppi:{generation:`${peakBin}-${adaptive}`, oldest_seq:1,
+                                latest_seq:spokes.length, spokes}}});
+                    const chart = rangeProfileCanvas.toDataURL();
+                    redrawPpiDisplay();
+                    return {echo:sample(peakBin), other:sample(peakBin, 8), unobserved:sample(peakBin, 180),
+                        rawUnchanged:lastRangeProfile === raw && raw[peakBin] === 5000 &&
+                            rangeProfileCanvas.toDataURL() === chart};
+                };
+                return {firstBin, step, kept:run(320,false), skipped:run(321,false), adaptive:run(321,true)};
+            }""", bin_size)
+            self.assertEqual((result["firstBin"], result["step"]), (2, 2))
+            for case in ("kept", "skipped", "adaptive"):
+                with self.subTest(case=case):
+                    self.assertGreater(result[case]["echo"], 120, result)
+                    self.assertLess(result[case]["unobserved"], 90, result)
+                    self.assertTrue(result[case]["rawUnchanged"], result)
+            self.assertLess(result["adaptive"]["other"], 90, result)
+            browser.close()
+
+    def test_ppi_historical_wide_range_preserves_a_single_bin_echo(self):
+        with sync_playwright() as playwright:
+            browser = self._new_browser(playwright)
+            page = browser.new_page()
+            page.goto((Path(__file__).resolve().parents[1] / 'radar_app.html').as_uri())
+            page.select_option('#ppiViewSelect', 'intensity')
+            page.select_option('#ppiDisplayRangeSelect', '200')
+            page.select_option('#ppiContrastMode', 'raw')
+            result = page.evaluate("""() => {
+                document.getElementById('ppiDisplayThresholdInput').value = '0';
+                document.getElementById('ppiDisplayBrightnessInput').value = '100';
+                const binSize = 0.48851678733422854;
+                const profile = Array(512).fill(100);
+                profile[320] = 5000; // Historical view starts at bin 1, so this bin was skipped.
+                const encoded = btoa(profile.map(x => String.fromCharCode(x & 255, x >> 8)).join(''));
+                const frame = {record_index:4, frame_num:100, tlv_types:[2],
+                    historical_intensity:{selected_status:'registered', selected_profile_u16le:encoded,
+                        bin_size_m:binSize, spokes:[{yaw_deg:0, frame_num:100, record_index:4, profile_u16le:encoded}]}};
+                renderHistoricalIntensityPpi(frame);
+                const x = canvas.width / 2;
+                const y = canvas.height / 2 - Math.min(canvas.width, canvas.height) * 0.46 * binSize * 320 / 200;
+                return {echo:ctx.getImageData(x, Math.round(y), 1, 1).data[1],
+                    raw:lastRangeProfile[320], frame:historicalGapView.frame.frame_num};
+            }""")
+            self.assertGreater(result["echo"], 120, result)
+            self.assertEqual((result["raw"], result["frame"]), (5000, 100))
+            browser.close()
+
     def test_live_intensity_ppi_updates_current_radar_frame_label(self):
         with sync_playwright() as playwright:
             browser = self._new_browser(playwright)
@@ -1852,6 +1938,141 @@ class RadarAppTests(unittest.TestCase):
             self.assertTrue(page.locator("#replayPlayBtn").is_disabled())
             browser.close()
         self.assertEqual(page_errors, [])
+
+    def test_historical_intensity_replay_step_seek_and_switch(self):
+        page_url = (Path(__file__).resolve().parents[1] / "radar_app.html").as_uri()
+        with sync_playwright() as playwright:
+            browser = self._new_browser(playwright)
+            page = browser.new_page(viewport={"width": 1440, "height": 900})
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.goto(page_url, wait_until="networkidle")
+            page.evaluate("""() => {
+                window.sent = [];
+                ws = {readyState: WebSocket.OPEN, send: msg => sent.push(JSON.parse(msg))};
+                handleConfigResponse({type: 'replay_capture_list', captures: [{id:'capture_history', frames:3}]});
+            }""")
+            page.locator("#ppiViewSelect").select_option("intensity")
+            page.locator("#replayCaptureSelect").select_option("capture_history")
+            page.evaluate("""() => {
+                handleConfigResponse({type:'replay_frame_list', capture_id:'capture_history', offset:0,
+                    has_more:false, frames:[{record_index:0},{record_index:1},{record_index:2}]});
+                window.respond = (index, requestId = sent.at(-1).request_id) => handleConfigResponse({
+                    type:'replay_frame', capture_id:'capture_history', request_id:requestId,
+                    frame:{record_index:index, frame_num: 100 + index, points:[], tlv_types:[2],
+                      historical_intensity:{selected_status:'registered', selected_profile_u16le:'AAALAP8AAgA=',
+                        bin_size_m:null, time_basis:'host_packet_parse_monotonic', max_internal_gap_deg:12,
+                        window:{mode:sent.at(-1).intensity_window || 'rolling', complete:true,
+                            start_record_index:0, end_record_index:2},
+                        gap_frames:[100,102], spokes:[
+                          {yaw_deg:358, frame_num:100, profile_u16le:'AAALAP8AAgA='},
+                          ...(index === 2 ? [{yaw_deg:10, frame_num:102, profile_u16le:'AAALAP8AAgA='}] : [])
+                        ]}}
+                });
+                respond(0);
+            }""")
+            self.assertTrue(page.evaluate("sent.find(x => x.action === 'frame').include_intensity"))
+            page.locator("#replayPlayBtn").click()
+            page.wait_for_function("sent.at(-1).record_index === 1")
+            page.evaluate("respond(1)")
+            page.wait_for_function("sent.at(-1).record_index === 2")
+            page.evaluate("respond(2)")
+            self.assertIn("回放 #102", page.locator("#frameDisplay").text_content())
+            self.assertIn("12.00°", page.locator("#ppiCoverageStatus").text_content())
+            self.assertIn("100→102", page.locator("#ppiCoverageStatus").text_content())
+            self.assertIn("距离格", page.locator("#intensityPpiStatus").text_content())
+            pixels = page.evaluate("canvas.toDataURL()")
+            page.locator("#replaySeekInput").fill("1")
+            page.locator("#replaySeekInput").press("Enter")
+            page.evaluate("respond(0)")
+            page.locator("#replaySeekInput").fill("3")
+            page.locator("#replaySeekInput").press("Enter")
+            page.evaluate("respond(2)")
+            self.assertEqual(page.evaluate("canvas.toDataURL()"), pixels)
+            page.evaluate("respond(0, sent.at(-1).request_id - 1)")
+            page.evaluate("renderRadarFrame({frame_num: 999, range_profile: [1, 2, 3]})")
+            self.assertEqual(page.evaluate("canvas.toDataURL()"), pixels)
+            page.locator("#ppiDisplayBrightnessInput").fill("90")
+            self.assertIn("历史", page.locator("#intensityPpiStatus").text_content())
+            page.locator("#ppiViewSelect").select_option("points")
+            self.assertIn("输入/显示", page.locator("#pointsDisplay").text_content())
+            page.locator("#ppiViewSelect").select_option("intensity")
+            self.assertIn("2 条", page.locator("#intensityPpiStatus").text_content())
+            page.locator("#historicalPpiWindow").select_option("fixed_zero")
+            self.assertEqual(page.evaluate("sent.at(-1).intensity_window"), "fixed_zero")
+            self.assertEqual(page.evaluate("sent.at(-1).record_index"), 2)
+            page.evaluate("respond(2)")
+            self.assertIn("固定零位圈 · 完整圈", page.locator("#ppiCoverageStatus").text_content())
+            page.locator("#replayLiveBtn").click()
+            self.assertTrue(page.locator("#historicalGapPanel").is_hidden())
+            browser.close()
+        self.assertEqual(errors, [])
+
+    def test_historical_gap_click_separates_dark_spoke_cross_zero_gap_and_unscanned_sector(self):
+        page_url = (Path(__file__).resolve().parents[1] / "radar_app.html").as_uri()
+        with sync_playwright() as playwright:
+            browser = self._new_browser(playwright)
+            page = browser.new_page(viewport={"width": 1440, "height": 900})
+            page.goto(page_url, wait_until="networkidle")
+            page.select_option("#ppiViewSelect", "intensity")
+            page.evaluate("""() => {
+                const profile = 'AAAAAAAAAAA=';  // Recorded azimuth, no visible echo.
+                replayState.active = true;
+                replayState.displayedFrame = {frame_num:108, record_index:8, points:[], tlv_types:[2],
+                    historical_intensity:{selected_status:'registered', selected_profile_u16le:profile,
+                      bin_size_m:null, max_internal_gap_deg:12, gap_frames:[100,106],
+                      window:{mode:'rolling',complete:false,start_record_index:0,end_record_index:8},
+                      spokes:[{yaw_deg:358,frame_num:100,record_index:0,profile_u16le:profile},
+                              {yaw_deg:10,frame_num:106,record_index:6,profile_u16le:profile},
+                              {yaw_deg:12,frame_num:107,record_index:7,profile_u16le:profile},
+                              {yaw_deg:14,frame_num:108,record_index:8,profile_u16le:profile}],
+                      internal_gaps:[{start_deg:358,end_deg:10,direction:1,width_deg:12,
+                        start_frame_num:100,end_frame_num:106,start_record_index:0,end_record_index:6,
+                        evidence:{interval_observed:true,raw_missing_count:1,raw_missing_frame_numbers:[102],
+                            records:[{record_index:3,frame_num:103,status:'registration_rejected',reason:'unbracketed'}]}}]}};
+                renderHistoricalIntensityPpi(replayState.displayedFrame);
+            }""")
+
+            def click_bearing(degrees):
+                import math
+                canvas = page.locator("#radarCanvas")
+                canvas.scroll_into_view_if_needed()
+                box = canvas.bounding_box()
+                radius = min(box["width"], box["height"]) * 0.32
+                page.mouse.click(box["x"] + box["width"]/2 + radius * math.sin(math.radians(degrees)),
+                                 box["y"] + box["height"]/2 - radius * math.cos(math.radians(degrees)))
+
+            evidence = page.locator("#ppiGapEvidence")
+            click_bearing(2)
+            self.assertIn("已采样", evidence.inner_text(timeout=1500))
+            self.assertIn("#100", evidence.inner_text())
+            self.assertIn("2.00°", evidence.inner_text())
+            click_bearing(358)
+            details = evidence.inner_text()
+            for expected in ("2.00°", "350.00°", "#100", "#106", "#102", "#103", "索引 3", "unbracketed"):
+                self.assertIn(expected, details)
+            self.assertEqual(page.evaluate("historicalGapView.data.internal_gaps[0].start_deg"), 358)
+            click_bearing(180)
+            self.assertIn("未采样", evidence.inner_text())
+            self.assertNotIn("#102", evidence.inner_text())
+            page.evaluate("""() => {
+                replayState.displayedFrame.historical_intensity.window.complete = true;
+                renderHistoricalIntensityPpi(replayState.displayedFrame);
+            }""")
+            click_bearing(180)
+            self.assertIn("未判定", evidence.inner_text())
+            page.get_by_role('button', name='顺时针 10°', exact=True).click(timeout=1500)
+            click_bearing(12)
+            self.assertIn("#100", evidence.inner_text())
+            self.assertIn("12.00°", evidence.inner_text())
+            click_bearing(8)
+            for expected in ("12.00°", "0.00°", "12.00°", "#100", "#106", "#102", "#103"):
+                self.assertIn(expected, evidence.inner_text())
+            self.assertEqual(page.evaluate('replayState.displayedFrame.frame_num'), 108)
+            self.assertEqual(page.evaluate('historicalGapView.data.internal_gaps[0].start_deg'), 358)
+            page.select_option("#ppiViewSelect", "points")
+            self.assertTrue(evidence.is_hidden())
+            browser.close()
 
     def test_matched_radar_frame_fetches_and_displays_mock_camera_image(self):
         page_url = (Path(__file__).resolve().parents[1] / "radar_app.html").as_uri()

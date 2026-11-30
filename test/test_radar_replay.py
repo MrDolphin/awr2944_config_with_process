@@ -1,3 +1,7 @@
+import base64
+import hashlib
+import json
+import struct
 import tempfile
 import unittest
 from pathlib import Path
@@ -71,6 +75,128 @@ class CaptureCatalogTests(unittest.TestCase):
         self.assertAlmostEqual(analysis["summary"]["noise_db"]["mean"], 4.0)
         self.assertEqual(analysis["trend"][1]["point_count"], 1)
         self.assertAlmostEqual(analysis["trend"][1]["range_mean_m"], 2.291287847, places=6)
+
+
+class HistoricalIntensityTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.capture = self.root / "capture_replay"
+        self.capture.mkdir()
+        self.catalog = CaptureCatalog(self.root)
+        self.profile = struct.pack("<4H", 7, 25, 65535, 2)
+        cfg = "profileCfg 0 77 186 7 57.14 0 0 4 1 8 13349 0 0 158\n"
+        self.metadata = {"active_config": {
+            "content": cfg, "sha256": hashlib.sha256(cfg.encode()).hexdigest(),
+        }}
+        self.write_metadata()
+        packet_header = struct.Struct("<8sIIIIIIII")
+        raw, records, events = bytearray(), [], []
+        for i in range(7):
+            frame = 100 + i
+            stamp = 5 + i / 100
+            payload = struct.pack("<II", 2, len(self.profile)) + self.profile if i != 5 else b""
+            kinds = [2] if payload else []
+            if i == 2:  # A later corrupt TLV must invalidate even a readable TLV2.
+                payload += struct.pack("<II", 6, 100)
+                kinds.append(6)
+            records.append(dict(record_index=i, frame_num=frame, host_monotonic_s=stamp,
+                                raw_offset=len(raw), raw_length=packet_header.size + len(payload), tlv_types=kinds))
+            raw += packet_header.pack(b"\x02\x01\x04\x03\x06\x05\x08\x07", 1,
+                                      packet_header.size + len(payload), 0, frame, 0, 0, len(kinds), 0)
+            raw += payload
+            events.append(dict(frame_num=frame, host_monotonic_s=stamp if i != 1 else stamp + 0.001,
+                               yaw_deg=358 + i * 2, status="unbracketed" if i == 3 else "registered",
+                               time_basis="host_packet_parse_monotonic"))
+        events.append(dict(events[4]))  # Ambiguous evidence must not create a spoke.
+        (self.capture / "frames.tlv").write_bytes(raw)
+        (self.capture / "frames.jsonl").write_text("".join(json.dumps(x) + "\n" for x in records))
+        (self.capture / "live_registration.jsonl").write_text("".join(json.dumps(x) + "\n" for x in events))
+
+    def write_metadata(self):
+        (self.capture / "metadata.json").write_text(json.dumps(self.metadata), encoding="utf-8")
+
+    def history(self, index):
+        return self.catalog.get_frame(self.capture.name, index, include_intensity=True)["historical_intensity"]
+
+    def test_historical_seek_is_deterministic_and_only_paints_valid_unique_spokes(self):
+        direct = self.history(6)
+        for i in range(6):
+            self.history(i)
+        self.assertEqual(self.history(6), direct)
+        self.assertEqual([s["frame_num"] for s in direct["spokes"]], [100, 106])
+        self.assertEqual([s["yaw_deg"] for s in direct["spokes"]], [358, 10])
+        self.assertEqual(base64.b64decode(direct["spokes"][0]["profile_u16le"]), self.profile)
+        self.assertEqual(direct["max_internal_gap_deg"], 12)
+        self.assertGreater(direct["bin_size_m"], 0)
+        self.assertNotIn("historical_intensity", self.catalog.get_frame(self.capture.name, 6))
+
+    def test_historical_selected_profile_is_independent_of_angle_or_packet_failures(self):
+        self.assertEqual(self.history(1)["selected_status"], "angle_unavailable")
+        self.assertTrue(self.history(1)["selected_profile_u16le"])
+        self.assertEqual(self.history(2)["selected_status"], "malformed_packet")
+        self.assertIsNone(self.history(2)["selected_profile_u16le"])
+        self.assertEqual(self.history(3)["selected_status"], "registration_rejected")
+        self.assertEqual(self.history(3)["selected_registration_status"], "unbracketed")
+        self.assertEqual(self.history(5)["selected_status"], "tlv2_missing")
+        (self.capture / "live_registration.jsonl").unlink()
+        self.metadata["active_config"]["sha256"] = "wrong"
+        self.write_metadata()
+        profile_only = self.history(6)
+        self.assertEqual(profile_only["spokes"], [])
+        self.assertIsNone(profile_only["bin_size_m"])
+        self.assertTrue(profile_only["selected_profile_u16le"])
+
+    def test_gap_evidence_uses_archived_frame_indices_and_keeps_causes_separate(self):
+        path = self.capture / "frames.jsonl"
+        lines = path.read_text().splitlines(keepends=True)
+        path.write_text("".join(line for i, line in enumerate(lines) if i != 4))
+        gap, = self.history(6).get("internal_gaps", [])
+        self.assertEqual((gap["start_deg"], gap["end_deg"], gap["direction"]), (358, 10, 1))
+        self.assertEqual((gap["start_frame_num"], gap["end_frame_num"]), (100, 106))
+        self.assertEqual((gap["start_record_index"], gap["end_record_index"]), (0, 6))
+        evidence = gap["evidence"]
+        self.assertEqual(evidence["raw_missing_frame_numbers"], [104])
+        self.assertEqual(evidence["raw_missing_count"], 1)
+        self.assertEqual(evidence["records"], [
+            {"record_index": 1, "frame_num": 101, "status": "angle_unavailable"},
+            {"record_index": 2, "frame_num": 102, "status": "malformed_packet"},
+            {"record_index": 3, "frame_num": 103, "status": "registration_rejected", "reason": "unbracketed"},
+            {"record_index": 5, "frame_num": 105, "status": "tlv2_missing"},
+        ])
+
+    def test_fixed_zero_turn_is_frozen_between_recorded_crossings(self):
+        packet_header = struct.Struct("<8sIIIIIIII")
+        tlv = struct.pack("<II", 2, len(self.profile)) + self.profile
+        length = packet_header.size + len(tlv)
+        raw, records, events = bytearray(), [], []
+        for index in range(100):
+            number = ((2**32 - 10) + index) % 2**32
+            stamp = 5 + index / 50
+            raw += packet_header.pack(b"\x02\x01\x04\x03\x06\x05\x08\x07", 1, length, 0, number, 0, 0, 1, 0)
+            raw += tlv
+            records.append(dict(record_index=index, frame_num=number, host_monotonic_s=stamp,
+                                raw_offset=index * length, raw_length=length, tlv_types=[2]))
+            events.append(dict(frame_num=number, host_monotonic_s=stamp, yaw_deg=(350 + 5*index) % 360,
+                               status="registered", time_basis="host_packet_parse_monotonic"))
+        (self.capture / "frames.tlv").write_bytes(raw)
+        for filename, rows in (("frames.jsonl", records), ("live_registration.jsonl", events)):
+            (self.capture / filename).write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+        def fixed(i):
+            return self.catalog.get_frame(self.capture.name, i, include_intensity=True,
+                                          intensity_window="fixed_zero")["historical_intensity"]
+
+        first = fixed(2)
+        self.assertEqual(first["window"], {"mode": "fixed_zero", "complete": True,
+                                           "start_record_index": 2, "end_record_index": 73})
+        self.assertEqual([s["record_index"] for s in first["spokes"]], list(range(2, 74)))
+        self.assertEqual(fixed(50)["spokes"], first["spokes"])
+        self.assertEqual(self.history(50)["spokes"][-1]["record_index"], 50)
+        self.assertFalse(fixed(1)["window"]["complete"])
+        self.assertFalse(fixed(85)["window"]["complete"])
+        self.assertEqual(fixed(85)["spokes"][-1]["record_index"], 99)
 
 
 if __name__ == "__main__":

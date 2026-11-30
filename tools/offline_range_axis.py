@@ -10,11 +10,13 @@ mmwave_mcuplus_sdk_user_guide.pdf
 
 from __future__ import annotations
 
+import argparse
 import hashlib
+import json
 import math
+from pathlib import Path
 
-
-SPEED_OF_LIGHT_MPS = 299_792_458
+from range_profile_axis import range_profile_bin_size_m
 
 
 def _fallback(reason: str, bin_count: int, config_sha256: str | None = None) -> dict:
@@ -47,6 +49,38 @@ def _positive_float(value: str, field: str) -> float:
     return number
 
 
+def _cfg_commands(content: str) -> dict[str, list[list[str]]]:
+    commands: dict[str, list[list[str]]] = {}
+    for raw in content.splitlines():
+        tokens = raw.split("%", 1)[0].split("#", 1)[0].split()
+        if tokens:
+            commands.setdefault(tokens[0], []).append(tokens)
+    return commands
+
+
+def _configured_range_filter(commands: dict[str, list[list[str]]]) -> list[float] | None:
+    rows = commands.get("cfarFovCfg", [])
+    if any(len(row) != 5 or row[1] not in ("-1", "0") or row[2] not in ("0", "1") for row in rows):
+        raise ValueError("cfarFovCfg: unsupported or incomplete command")
+    ranges = [row for row in rows if row[2] == "0"]
+    if len(ranges) > 1:
+        raise ValueError("cfarFovCfg: conflicting range filters")
+    if not ranges:
+        return None
+    low, high = map(float, ranges[0][3:5])
+    if not all(map(math.isfinite, (low, high))) or low < 0 or high <= low:
+        raise ValueError("cfarFovCfg: invalid range filter")
+    return [low, high]
+
+
+def _finite_browser_step(content: str, bin_count: int) -> float | None:
+    try:
+        step = range_profile_bin_size_m(content, bin_count)
+    except (ZeroDivisionError, OverflowError):
+        return None
+    return step if step is not None and step > 0 and math.isfinite(step * bin_count) else None
+
+
 def diagnose_capture_range_axis(metadata: dict, tlv2_bin_count: int) -> dict:
     """Return a theoretical axis, or preserve raw bin indices if evidence is weak.
 
@@ -64,11 +98,7 @@ def diagnose_capture_range_axis(metadata: dict, tlv2_bin_count: int) -> dict:
     if config.get("sha256") is not None and config["sha256"] != digest:
         return _fallback("active_config SHA-256 does not match content", tlv2_bin_count, digest)
 
-    commands: dict[str, list[list[str]]] = {}
-    for raw_line in content.splitlines():
-        tokens = raw_line.split("%", 1)[0].split("#", 1)[0].split()
-        if tokens:
-            commands.setdefault(tokens[0], []).append(tokens)
+    commands = _cfg_commands(content)
 
     try:
         adc = _one(commands, "adcCfg")
@@ -115,27 +145,13 @@ def diagnose_capture_range_axis(metadata: dict, tlv2_bin_count: int) -> dict:
         if tlv2_bin_count != fft_size // 2:
             raise ValueError("TLV2 bin count differs from real-ADC FFT positive half")
 
-        for row in commands.get("cfarFovCfg", []):
-            if len(row) != 5 or row[1] not in ("-1", "0") or row[2] not in ("0", "1"):
-                raise ValueError("cfarFovCfg: unsupported or incomplete command")
-        range_fov = [row for row in commands.get("cfarFovCfg", []) if row[2] == "0"]
-        if len(range_fov) > 1:
-            raise ValueError("cfarFovCfg: conflicting range filters")
-        cfar_range = None
-        if range_fov:
-            row = range_fov[0]
-            if len(row) != 5 or row[1] not in ("-1", "0"):
-                raise ValueError("cfarFovCfg: unsupported range-filter layout")
-            low, high = float(row[3]), float(row[4])
-            if not all(map(math.isfinite, (low, high))) or low < 0 or high <= low:
-                raise ValueError("cfarFovCfg: invalid range filter")
-            cfar_range = [low, high]
+        cfar_range = _configured_range_filter(commands)
     except (ValueError, OverflowError, IndexError) as exc:
         return _fallback(str(exc), tlv2_bin_count, digest)
 
-    step = SPEED_OF_LIGHT_MPS * sample_rate / (2 * slope * fft_size)
-    if not math.isfinite(step) or step <= 0 or not math.isfinite(step * tlv2_bin_count):
-        return _fallback("profileCfg: theoretical range axis is not finite", tlv2_bin_count, digest)
+    step = _finite_browser_step(" ".join(profile), tlv2_bin_count)
+    if step is None:
+        return _fallback("profileCfg: theoretical range axis is unsupported or not finite", tlv2_bin_count, digest)
     return {
         "range_axis": "metres_theoretical_uncalibrated",
         "reason": None,
@@ -154,3 +170,75 @@ def diagnose_capture_range_axis(metadata: dict, tlv2_bin_count: int) -> dict:
             "or field-validated range claim. cfarFovCfg filters output points only."
         ),
     }
+
+
+def describe_range_domains(metadata: dict, tlv2_bin_count: int, ppi_radius_m: float) -> dict:
+    """Compare configured filtering, requested zoom and the TLV2 range coordinate."""
+    if type(tlv2_bin_count) is not int or tlv2_bin_count < 1:
+        raise ValueError("TLV2 bin count must be a positive integer")
+    if ppi_radius_m not in (15, 30, 50, 100, 200):
+        raise ValueError("PPI radius must be one of the current metric display presets")
+    axis = diagnose_capture_range_axis(metadata, tlv2_bin_count)
+    cfg = metadata.get("active_config") if isinstance(metadata, dict) else None
+    content = cfg.get("content") if isinstance(cfg, dict) else None
+    digest = hashlib.sha256(content.encode("utf-8")).hexdigest() if isinstance(content, str) and content.strip() else None
+    expected = cfg.get("sha256") if isinstance(cfg, dict) else None
+    integrity = ("missing_content" if digest is None else "hash_not_provided" if expected is None
+                 else "verified" if expected == digest else "hash_mismatch")
+    filt = None
+    filter_note = None
+    if integrity in ("verified", "hash_not_provided"):
+        try:
+            filt = _configured_range_filter(_cfg_commands(content))
+        except ValueError as exc:
+            filter_note = str(exc)
+    else:
+        filter_note = integrity
+
+    browser_step = (_finite_browser_step(content, tlv2_bin_count)
+                    if integrity in ("verified", "hash_not_provided") else None)
+    bin_end = tlv2_bin_count - 1
+    browser_end = browser_step * bin_end if browser_step is not None else None
+    historical_end = browser_end if integrity == "verified" else None
+    return {
+        "configuration_integrity": integrity,
+        "configured_detection_filter_m": filt,
+        "detection_filter_note": filter_note,
+        "requested_ppi_radius_m": ppi_radius_m,
+        "effective_live_tlv2_ppi_radius_m": ppi_radius_m if browser_end is not None else None,
+        "effective_historical_tlv2_ppi_radius_m": (
+            min(ppi_radius_m, historical_end) if historical_end is not None else None
+        ),
+        "range_profile_axis_units": "m" if browser_end is not None else "bin",
+        "range_profile_axis_last_coordinate": browser_end if browser_end is not None else bin_end,
+        "browser_range_profile_bin_size_m": browser_step,
+        "tlv2_axis": axis,
+        "physical_detection_verified": False,
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--metadata", type=Path, help="Recorded metadata.json")
+    source.add_argument("--cfg", type=Path, help="Standalone CFG to inspect (does not prove application)")
+    parser.add_argument("--tlv2-bins", type=int, required=True, help="Observed range-profile length")
+    parser.add_argument("--ppi-radius-m", type=int, choices=(15, 30, 50, 100, 200), required=True)
+    args = parser.parse_args()
+    try:
+        if args.cfg:
+            content = args.cfg.read_bytes().decode("utf-8-sig")
+            digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+            metadata = {"active_config": {"content": content, "sha256": digest}}
+        else:
+            metadata = json.loads(args.metadata.read_text(encoding="utf-8-sig"))
+        report = describe_range_domains(metadata, args.tlv2_bins, args.ppi_radius_m)
+    except (OSError, ValueError) as exc:
+        parser.exit(2, f"{exc}\n")
+    report["input_kind"] = "standalone_cfg_not_proof_of_application" if args.cfg else "capture_metadata"
+    print(json.dumps(report, indent=2, allow_nan=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

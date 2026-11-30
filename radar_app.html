@@ -260,6 +260,30 @@
             display: block;
         }
 
+        #historicalGapPanel:not([hidden]) {
+            margin-top: 6px;
+            padding-top: 6px;
+            border-top: 1px solid #22505a;
+        }
+
+        .historical-gap-controls {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 6px;
+        }
+
+        #ppiGapEvidence {
+            margin-top: 4px;
+            max-height: 9em;
+            overflow: auto;
+            white-space: pre-line;
+            overflow-wrap: anywhere;
+            font-size: 12px;
+            line-height: 1.4;
+            color: #b9dfe7;
+        }
+
         .ppi-status-row {
             display: flex;
             align-items: center;
@@ -1434,6 +1458,12 @@
                         <button id="replayPlayBtn" type="button" disabled style="flex:1; padding:3px 4px;">播放</button>
                         <button id="replayNextBtn" type="button" disabled style="flex:1; padding:3px 4px;">下一帧</button>
                     </div>
+                    <form id="replaySeekForm" style="display:flex; gap:6px; align-items:center; margin-top:6px;">
+                        <label for="replaySeekInput">跳到第</label>
+                        <input id="replaySeekInput" type="number" min="1" step="1" required disabled
+                            style="min-width:0; flex:1; width:0;" aria-label="采集内序号，从 1 开始">
+                        <button id="replaySeekBtn" type="submit" disabled style="padding:3px 6px;">帧 · 跳转</button>
+                    </form>
                 </div>
                 <div class="hud-box filter-tune-panel">
                     <div class="filter-title">点云过滤调参</div>
@@ -1575,6 +1605,17 @@
                             <div id="intensityPpiStatus" role="status">切换后显示实测方位线；未采样方位留白。仅调显示，不是 SNR 门限</div>
                         </div>
                         <div id="ppiCoverageStatus" role="status">方位覆盖：等待服务端诊断；外圈短刻度表示采样位置，不是目标</div>
+                        <div id="historicalGapPanel" hidden>
+                            <div class="historical-gap-controls">
+                                <label for="historicalPpiWindow">回放范围</label>
+                                <select id="historicalPpiWindow">
+                                    <option value="rolling">滚动最近 360°</option>
+                                    <option value="fixed_zero">固定零位圈</option>
+                                </select>
+                                <button id="historicalMaxGapBtn" type="button" disabled>查看最大角间隔</button>
+                            </div>
+                            <div id="ppiGapEvidence" role="status"></div>
+                        </div>
                     </div>
                 </div>
                 <canvas id="radarCanvas" width="800" height="800"></canvas>
@@ -2482,8 +2523,10 @@
         let healthPollTimer = null;
         const replayState = {
             active: false, captureId: '', frames: [], position: -1, playing: false,
-            hasMore: false, loadingFrames: false, requestId: 0, pendingRequestId: null
+            hasMore: false, loadingFrames: false, requestId: 0, pendingRequestId: null,
+            displayedFrame: null, seekPosition: null, playToken: 0
         };
+        let historicalGapView = null;
         let noiseBaselineDb = 80;
         let lineClusterMinLengthM = 1.35;
         let lineClusterMinRatio = 3.0;
@@ -3561,6 +3604,9 @@
                 if (next === 0) localStorage.removeItem(PPI_ROTATION_STORAGE_KEY);
                 else localStorage.setItem(PPI_ROTATION_STORAGE_KEY, String(next));
             } catch (_) { /* Keep the adjustment for this page. */ }
+            if (historicalGapView) {
+                document.getElementById('ppiGapEvidence').textContent = '画面已旋转；点击当前扇区核对方位和帧号。';
+            }
             redrawPpiDisplay();
         }
 
@@ -3629,6 +3675,10 @@
             return normalizePpiDegrees(reflectPpiBearing(yaw) + ppiRotationDeg);
         }
 
+        function ppiBearingToYaw(bearing) {
+            return reflectPpiBearing(bearing - ppiRotationDeg);
+        }
+
         function ingestIntensityPpi(batch) {
             if (!batch) return false;
             if (batch.state === 'disabled' || !batch.generation) {
@@ -3678,11 +3728,20 @@
             return changed;
         }
 
+        function ppiRangeGroupPeak(profile, firstBin, lastBin, background) {
+            let peak = 0;
+            for (let bin = firstBin; bin <= lastBin; bin++) {
+                const residual = profile[bin] - (background ? background[bin] : 0);
+                if (residual > peak) peak = residual;
+            }
+            return peak;
+        }
+
         function buildIntensityPpiContrastModel(spokes, firstBin, maxBin, step, adaptive) {
             const background = adaptive && spokes.length >= 8 ? new Float32Array(maxBin + 1) : null;
             if (background) {
                 const stride = Math.max(1, Math.floor(spokes.length / 64));
-                for (let bin = firstBin; bin <= maxBin; bin += step) {
+                for (let bin = firstBin; bin <= maxBin; bin++) {
                     const samples = [];
                     for (let i = 0; i < spokes.length; i += stride) {
                         samples.push(spokes[i].range_profile[bin]);
@@ -3695,7 +3754,8 @@
             const valueStride = Math.max(1, Math.floor(spokes.length / 128));
             for (let i = 0; i < spokes.length; i += valueStride) {
                 for (let bin = firstBin; bin <= maxBin; bin += step) {
-                    values.push(Math.max(0, spokes[i].range_profile[bin] - (background ? background[bin] : 0)));
+                    values.push(ppiRangeGroupPeak(spokes[i].range_profile, bin,
+                        Math.min(maxBin, bin + step - 1), background));
                 }
             }
             values.sort((a, b) => a - b);
@@ -3705,13 +3765,17 @@
             return {background, floor, ceiling};
         }
 
-        function ppiIntensityNormalized(value, bin, model) {
+        function normalizePpiIntensityResidual(residual, model) {
             if (!(model.ceiling > model.floor)) return 0;
-            const residual = Math.max(0, value - (model.background ? model.background[bin] : 0));
             return Math.max(0, Math.min(1, (residual - model.floor) / (model.ceiling - model.floor)));
         }
 
-        function buildIntensityPpiCells(spokes) {
+        function ppiIntensityNormalized(value, bin, model) {
+            return normalizePpiIntensityResidual(
+                Math.max(0, value - (model.background ? model.background[bin] : 0)), model);
+        }
+
+        function buildIntensityPpiCells(spokes, historical = false) {
             // Display support, NOT an antenna beamwidth or a coverage claim.
             // Estimate normal spacing in acquisition order (not interleaved old turns).
             const deltas = [];
@@ -3735,15 +3799,26 @@
             // At most 6 degrees per cell even when only a few bearings were sampled.
             const normal = Math.min(6, typical);
             const angles = [...byAngle.keys()].sort((a, b) => a - b);
-            const halfWidth = gap => gap <= normal * 1.5 + 1e-6
-                ? Math.min(3, gap / 2) : normal / 2;
+            const nextSample = historical ? new Map(spokes.slice(0, -1).map((s, i) => [s, spokes[i + 1]])) : null;
+            const halfWidth = (gap, left, right) => {
+                if (historical) {
+                    const a = byAngle.get(left), b = byAngle.get(right);
+                    const adjacent = a !== b && (
+                        (nextSample.get(a) === b && ((b.frame_num - a.frame_num) >>> 0) === 1) ||
+                        (nextSample.get(b) === a && ((a.frame_num - b.frame_num) >>> 0) === 1));
+                    if (!adjacent) return Math.min(normal / 2, gap / 4);
+                }
+                return gap <= normal * 1.5 + 1e-6 ? Math.min(3, gap / 2) : normal / 2;
+            };
             return angles.map((angle, index) => {
+                const left = angles[(index + angles.length - 1) % angles.length];
+                const right = angles[(index + 1) % angles.length];
                 const leftGap = angles.length > 1
-                    ? (angle - angles[(index + angles.length - 1) % angles.length] + 360) % 360 : 360;
+                    ? (angle - left + 360) % 360 : 360;
                 const rightGap = angles.length > 1
-                    ? (angles[(index + 1) % angles.length] - angle + 360) % 360 : 360;
-                return {spoke: byAngle.get(angle), start_deg: angle - halfWidth(leftGap),
-                    end_deg: angle + halfWidth(rightGap)};
+                    ? (right - angle + 360) % 360 : 360;
+                return {spoke: byAngle.get(angle), start_deg: angle - halfWidth(leftGap, left, angle),
+                    end_deg: angle + halfWidth(rightGap, angle, right)};
             });
         }
 
@@ -3845,6 +3920,7 @@
                 ` · 有界扇形 · ${adaptive ? '背景扣除' : '原始强度'} · 抑制 ${Math.round(threshold * 100)}% / 亮度 ${Math.round(brightness * 100)}%`;
             status.title = (binSize ? '理论距离轴，未经实测标定' :
                 '距离格索引，未标定；米制盲区未应用：缺少距离格宽') +
+                '；显示合并距离格时保留组内峰值，原始距离剖面不变' +
                 '；扇形为显示单元，不是实测波束宽度：正常相邻角中点分界，超过典型间隔 1.5 倍保留缺口，单元最大 6°；回波对比、背景抑制和亮度仅改变显示，不是 SNR 门限；' + clockLabel;
             setPointsDisplay(`TLV2 ${spokes.length} 条方位线（非点云）`);
             document.getElementById('targetsDisplay').innerText = '强度诊断';
@@ -3861,9 +3937,10 @@
             return {firstBin, maxBin, step};
         }
 
-        function paintIntensityPpi(spokes, binSize, axisMax, blindZone, options) {
+        function paintIntensityPpi(spokes, binSize, axisMax, blindZone, options, historical = false, cells = null) {
             const {threshold, brightness, adaptive} = options;
-            drawGrid360(axisMax, binSize ? 'm' : 'bin', 'TLV2 强度 PPI · 未采样方位留白', true,
+            drawGrid360(axisMax, binSize ? 'm' : 'bin', historical
+                ? '历史 TLV2 · 未采样方位留白' : 'TLV2 强度 PPI · 未采样方位留白', true,
                 spokes.length ? PPI_FORWARD_REFERENCE : PPI_NO_ANGLE_REFERENCE);
             const radiusPx = Math.min(canvas.width, canvas.height) * 0.46;
             const cx = canvas.width / 2;
@@ -3914,20 +3991,22 @@
                 return;
             }
             const paths = Array.from({length: 16}, () => new Path2D());
-            for (const cell of buildIntensityPpiCells(spokes)) {
+            const scale = binSize ? binSize / axisMax : 1 / maxBin;
+            for (const cell of cells || buildIntensityPpiCells(spokes, historical)) {
                 const spoke = cell.spoke;
                 // Reversing direction swaps the edges. Advance by the original width so
                 // a cell straddling zero stays a short arc instead of wrapping a whole turn.
                 const start = (yawToPpiBearing(cell.end_deg) - 90) * Math.PI / 180;
                 const end = start + (cell.end_deg - cell.start_deg) * Math.PI / 180;
                 for (let bin = firstBin; bin <= maxBin; bin += step) {
-                    const value = ppiIntensityNormalized(spoke.range_profile[bin], bin, contrast);
+                    const lastBin = Math.min(maxBin, bin + step - 1);
+                    const peak = ppiRangeGroupPeak(spoke.range_profile, bin, lastBin, contrast.background);
+                    const value = normalizePpiIntensityResidual(peak, contrast);
                     if (value <= threshold) continue;
                     const adjusted = (value - threshold) / (1 - threshold);
                     const bucket = Math.max(1, Math.min(15, Math.ceil(adjusted * 15)));
-                    const scale = binSize ? binSize / axisMax : 1 / maxBin;
-                    const r0 = radiusPx * Math.max(0, bin - step / 2) * scale;
-                    const r1 = radiusPx * Math.min(maxBin, bin + step / 2) * scale;
+                    const r0 = radiusPx * Math.max(0, bin - 0.5) * scale;
+                    const r1 = radiusPx * Math.min(maxBin, lastBin + 0.5) * scale;
                     const path = paths[bucket];
                     path.moveTo(cx + Math.cos(start) * r0, cy + Math.sin(start) * r0);
                     path.arc(cx, cy, r1, start, end);
@@ -4490,6 +4569,10 @@
         }
 
         function handleReplayCanvasClick(event) {
+            if (document.getElementById('ppiViewSelect').value === 'intensity') {
+                if (replayState.active) inspectHistoricalPpiClick(event);
+                return;
+            }
             if (!replayState.active || !replaySpatialAnalysis.points.length) return;
             const bounds = canvas.getBoundingClientRect();
             const px = (event.clientX - bounds.left) * canvas.width / bounds.width;
@@ -4549,6 +4632,11 @@
         }
 
         function renderReplayFrame(frame, preserveSelection = false) {
+            if (document.getElementById('ppiViewSelect').value === 'intensity') {
+                renderHistoricalIntensityPpi(frame);
+                renderReplayFrameDetail(frame);
+                return;
+            }
             updateRadarDisplayRange();
             const blindZone = getBlindZoneM();
             const points = (frame.points || []).filter(pt => Math.hypot(pt.x, pt.y) >= blindZone && isPointUsable(pt));
@@ -4579,7 +4667,160 @@
             drawRangeProfile([]);
         }
 
+        function decodeHistoricalProfile(encoded) {
+            if (typeof encoded !== 'string' || encoded.length > 5464) return [];
+            let bytes;
+            try { bytes = atob(encoded); } catch { return []; }
+            if (bytes.length % 2) return [];
+            return Array.from({length: bytes.length / 2}, (_, i) =>
+                bytes.charCodeAt(i * 2) | (bytes.charCodeAt(i * 2 + 1) << 8));
+        }
+
+        function renderHistoricalIntensityPpi(frame = null) {
+            const requestedWindow = document.getElementById('historicalPpiWindow').value;
+            const payload = frame?.historical_intensity;
+            const data = (payload?.window?.mode || 'rolling') === requestedWindow ? payload : null;
+            const profile = decodeHistoricalProfile(data?.selected_profile_u16le);
+            const spokes = (data?.spokes || []).map(spoke => ({
+                ...spoke, range_profile: decodeHistoricalProfile(spoke.profile_u16le)
+            })).filter(s => s.range_profile.length && Number.isFinite(s.yaw_deg));
+            const binSize = data?.bin_size_m > 0 && Number.isFinite(data.bin_size_m) ? data.bin_size_m : null;
+            const available = Math.max(1, (profile.length || spokes[0]?.range_profile.length || 1) - 1);
+            const zoom = Number(ppiDisplayRangeSelect.value);
+            const axisMax = binSize ? Math.min(available * binSize, zoom > 0 ? zoom : Infinity) : available;
+            lastRangeProfile = profile;
+            lastRangeProfileBinSizeM = binSize;
+            drawRangeProfile(profile);
+            const cells = buildIntensityPpiCells(spokes, true);
+            paintIntensityPpi(spokes, binSize, axisMax, 0, intensityDisplayOptions(), true, cells);
+            const windowInfo = data?.window;
+            const windowLabel = windowInfo?.mode === 'fixed_zero'
+                ? `固定零位圈 · ${windowInfo.complete ? '完整圈' : '残圈／边界未证实'}` : '滚动最近 360°';
+            const windowIndex = windowInfo
+                ? `（索引 ${windowInfo.start_record_index}→${windowInfo.end_record_index}）` : '';
+            const gaps = data?.internal_gaps || [];
+            const largest = gaps.reduce((max, gap) => !max || gap.width_deg > max.width_deg ? gap : max, null);
+            const evidence = document.getElementById('ppiGapEvidence');
+            document.getElementById('historicalGapPanel').hidden = false;
+            document.getElementById('historicalMaxGapBtn').disabled = !largest;
+            if (historicalGapView?.frame !== frame || historicalGapView?.data !== data) {
+                evidence.textContent = cells.length ? '点击雷达图的扇区，区分已采样暗回波和角间隔。'
+                    : '无可绘制的历史方位；若有 TLV2，仅提供距离剖面。';
+            }
+            historicalGapView = {frame, data, cells, gaps, largest};
+            const status = document.getElementById('intensityPpiStatus');
+            const coverage = document.getElementById('ppiCoverageStatus');
+            const reasons = {registered:'已配准', angle_unavailable:'无可靠方位，仅提供距离剖面',
+                registration_rejected:'方位配准被拒绝，仅提供距离剖面',
+                tlv2_missing:'原始帧无 TLV2', malformed_packet:'原始包损坏，未绘制该帧',
+                raw_unavailable:'归档无原始包'};
+            const refusal = data?.selected_status === 'registration_rejected' && data.selected_registration_status
+                ? `（${data.selected_registration_status}）` : '';
+            status.textContent = frame
+                ? `历史 TLV2 · ${spokes.length} 条有效线 · ${binSize ? '归档 CFG 理论距离（m）' : '无米制轴，按距离格显示'} · 当前帧：${reasons[data?.selected_status] || '未获得历史强度数据'}${refusal}`
+                : '历史 TLV2 · 等待采集帧';
+            status.title = '仅使用录制的原始包和方位证据；当前 CFG 不参与换算。';
+            const gap = Number.isFinite(data?.max_internal_gap_deg)
+                ? `${data.max_internal_gap_deg.toFixed(2)}°（端点帧 ${data.gap_frames.join('→')}）` : '未判定';
+            const clock = data?.time_basis === 'frame_counter_x_cfg_period_estimate_only'
+                ? '录制时的帧号估计时标' : data?.time_basis === 'host_packet_parse_monotonic'
+                ? '录制时的主机解包时标' : '无可核对时标';
+            const skipped = data?.unpainted_records;
+            coverage.textContent = data ? `${windowLabel}${windowIndex} · 窗口内部最大角间隔 ${gap} · ${clock}（非 RF 采集时间）` +
+                (skipped ? ` · 坏包 ${skipped.malformed_packet} / TLV2 缺失 ${skipped.tlv2_missing} / 配准拒绝 ${skipped.registration_rejected} / 无可靠方位 ${skipped.angle_unavailable}` : '')
+                : '未加载历史方位证据 · 不使用实时数据填充';
+            coverage.title = '滚动窗口截至所选帧；固定零位圈可包含同圈中更晚的记录。最多绘制 512 条索引记录。内部角间隔不包含窗口首尾之间的扇区；外圈短刻度是录制采样位置，并非波束覆盖。';
+            document.getElementById('frameDisplay').innerText = frame ? `回放 #${frame.frame_num}` : '回放 --';
+            setPointsDisplay(`历史 TLV2 ${spokes.length} 条方位线`);
+            document.getElementById('targetsDisplay').innerText = '离线强度';
+            document.getElementById('sideInfoDisplay').innerText = frame ? `TLV:${(frame.tlv_types || []).join(',')}` : '--';
+        }
+
+        function redrawIntensityView() {
+            if (replayState.active) renderHistoricalIntensityPpi(replayState.displayedFrame);
+            else renderIntensityPpiFrame(latestCalibrationRadarFrame || {range_profile: []}, true);
+        }
+
+        function clearHistoricalGapView() {
+            historicalGapView = null;
+            document.getElementById('historicalGapPanel').hidden = true;
+        }
+
+        function freezeDisplayedReplayFrame() {
+            stopReplay();
+            if (replayState.seekPosition !== null) return;
+            const displayed = replayState.displayedFrame;
+            const position = replayState.frames.findIndex(row => row.record_index === displayed?.record_index);
+            if (position >= 0) {
+                replayState.pendingRequestId = null;
+                replayState.position = position;
+                updateReplayControls();
+                setReplayStatus(`已暂停在采集第 ${position + 1} 帧 · 雷达 #${displayed.frame_num}`);
+            }
+        }
+
+        function describeHistoricalGap(gap) {
+            const evidence = gap.evidence;
+            const lines = [`屏幕方位 ${yawToPpiBearing(gap.start_deg).toFixed(2)}° → ${yawToPpiBearing(gap.end_deg).toFixed(2)}° · 角间隔 ${gap.width_deg.toFixed(2)}°`,
+                `端点 #${gap.start_frame_num}（索引 ${gap.start_record_index}）→ #${gap.end_frame_num}（索引 ${gap.end_record_index}）`];
+            if (!evidence?.interval_observed) {
+                lines.push('原始帧号断档：未判定，端点间帧号无法连续核对。');
+            } else if (evidence.raw_missing_count) {
+                lines.push(`归档原始帧号断档 ${evidence.raw_missing_count}：` +
+                    evidence.raw_missing_frame_numbers.map(num => `#${num}`).join('、') +
+                    (evidence.raw_missing_frame_numbers.length < evidence.raw_missing_count ? '…' : '') +
+                    '（归档里不存在，不等于已证实串口丢帧）');
+            }
+            const categories = {tlv2_missing:'TLV2 缺失', registration_rejected:'配准拒绝',
+                malformed_packet:'原始坏包', angle_unavailable:'方位证据不足（未判定）',
+                incompatible_profile:'距离剖面规格不匹配'};
+            for (const [status, label] of Object.entries(categories)) {
+                const rows = (evidence?.records || []).filter(row => row.status === status);
+                if (!rows.length) continue;
+                const detail = rows.slice(0, 16).map(row => `#${row.frame_num}（索引 ${row.record_index}` +
+                    (row.reason ? `，${row.reason}` : '') + '）').join('、');
+                lines.push(`${label} ${rows.length}：${detail}${rows.length > 16 ? '…' : ''}`);
+            }
+            if (evidence?.interval_observed && !evidence.raw_missing_count && !evidence.records.length) {
+                lines.push('端点间未发现缺帧或拒绝证据；不能仅凭角间隔判为丢帧。');
+            }
+            return lines.join('\n');
+        }
+
+        function inspectHistoricalPpiClick(event) {
+            if (!historicalGapView || replayState.seekPosition !== null) return;
+            const bounds = canvas.getBoundingClientRect();
+            const dx = (event.clientX - bounds.left) * canvas.width / bounds.width - canvas.width / 2;
+            const dy = (event.clientY - bounds.top) * canvas.height / bounds.height - canvas.height / 2;
+            const radius = Math.hypot(dx, dy);
+            if (radius < 2 || radius > Math.min(canvas.width, canvas.height) * 0.46 + 7) return;
+            const angle = normalizePpiDegrees(Math.atan2(dx, -dy) * 180 / Math.PI);
+            const yaw = ppiBearingToYaw(angle);
+            const {data, cells, gaps} = historicalGapView;
+            const output = document.getElementById('ppiGapEvidence');
+            freezeDisplayedReplayFrame();
+            const cell = cells.find(({start_deg, end_deg}) =>
+                normalizePpiDegrees(yaw - start_deg) <= end_deg - start_deg);
+            if (cell) {
+                const {spoke} = cell;
+                output.textContent = `${angle.toFixed(2)}° · 已采样 · 方位线 ${yawToPpiBearing(spoke.yaw_deg).toFixed(2)}° · 雷达 #${spoke.frame_num}（索引 ${spoke.record_index ?? '未知'}）。回波偏暗不代表丢帧。`;
+                return;
+            }
+            const gap = gaps.find(item => normalizePpiDegrees(item.direction * (yaw - item.start_deg)) < item.width_deg);
+            if (gap) {
+                output.textContent = describeHistoricalGap(gap);
+                return;
+            }
+            const prefix = `${angle.toFixed(2)}° · `;
+            output.textContent = prefix + (!data?.internal_gaps || !cells.length
+                ? '未判定：没有可核对的历史方位区间。'
+                : data.window?.complete
+                ? '未判定：此处位于窗口首尾接缝，不能跨圈推断缺帧。'
+                : '未采样：此处在已证实方位区间之外，不能判为丢帧。');
+        }
+
         function renderRadarFrame(data) {
+            if (replayState.active) return;
             if (Number.isInteger(data.frame_num)) {
                 const now = performance.now();
                 const elapsed = now - lastFrameTime;
@@ -4930,8 +5171,10 @@
             if (!Number.isFinite(next) || next < 0) return;
             blindZoneM = Math.min(next, 2);
             localStorage.setItem(RADAR_BLIND_ZONE_STORAGE_KEY, String(blindZoneM));
-            if (replayState.active && replaySpatialAnalysis.frame) {
-                renderReplayFrame(replaySpatialAnalysis.frame, true);
+            if (replayState.active) {
+                if (replayState.displayedFrame && document.getElementById('ppiViewSelect').value !== 'intensity') {
+                    renderReplayFrame(replayState.displayedFrame, true);
+                }
             } else if (document.getElementById('ppiViewSelect').value === 'intensity') {
                 renderIntensityPpiFrame(latestCalibrationRadarFrame || {range_profile: []}, true);
             } else {
@@ -4942,13 +5185,13 @@
         ['ppiDisplayThresholdInput', 'ppiDisplayBrightnessInput'].forEach(id => {
             document.getElementById(id).addEventListener('input', () => {
                 if (document.getElementById('ppiViewSelect').value === 'intensity') {
-                    renderIntensityPpiFrame(latestCalibrationRadarFrame || {range_profile: []}, true);
+                    redrawIntensityView();
                 }
             });
         });
         document.getElementById('ppiContrastMode').addEventListener('change', () => {
             if (document.getElementById('ppiViewSelect').value === 'intensity') {
-                renderIntensityPpiFrame(latestCalibrationRadarFrame || {range_profile: []}, true);
+                redrawIntensityView();
             }
         });
 
@@ -4991,12 +5234,14 @@
             const selected = event.target.value;
             document.getElementById('minSnrCustomInput').disabled = selected !== 'custom';
             localStorage.setItem(MIN_SNR_STORAGE_KEY, selected);
-            if (replayState.active && replaySpatialAnalysis.frame) renderReplayFrame(replaySpatialAnalysis.frame, true);
+            if (replayState.active && replaySpatialAnalysis.frame && document.getElementById('ppiViewSelect').value !== 'intensity')
+                renderReplayFrame(replaySpatialAnalysis.frame, true);
         });
 
         document.getElementById('minSnrCustomInput').addEventListener('input', event => {
             localStorage.setItem(MIN_SNR_CUSTOM_STORAGE_KEY, event.target.value);
-            if (replayState.active && replaySpatialAnalysis.frame) renderReplayFrame(replaySpatialAnalysis.frame, true);
+            if (replayState.active && replaySpatialAnalysis.frame && document.getElementById('ppiViewSelect').value !== 'intensity')
+                renderReplayFrame(replaySpatialAnalysis.frame, true);
         });
 
         document.getElementById('liveObjectToggleBtn').addEventListener('click', () => {
@@ -5292,13 +5537,16 @@
 
         function updateReplayControls() {
             const hasFrames = replayState.active && replayState.frames.length > 0 && replaySocketReady();
-            document.getElementById('replayPreviousBtn').disabled = !hasFrames || replayState.position <= 0;
-            document.getElementById('replayNextBtn').disabled = !hasFrames || (
+            const seeking = replayState.seekPosition !== null;
+            document.getElementById('replayPreviousBtn').disabled = !hasFrames || seeking || replayState.position <= 0;
+            document.getElementById('replayNextBtn').disabled = !hasFrames || seeking || (
                 replayState.position >= replayState.frames.length - 1 && !replayState.hasMore
             );
             const playBtn = document.getElementById('replayPlayBtn');
-            playBtn.disabled = !hasFrames;
+            playBtn.disabled = !hasFrames || seeking;
             playBtn.innerText = replayState.playing ? '暂停' : '播放';
+            document.getElementById('replaySeekInput').disabled = !hasFrames;
+            document.getElementById('replaySeekBtn').disabled = !hasFrames;
         }
 
         function clearReplayVisualState() {
@@ -5323,9 +5571,14 @@
             stopReplay();
             replayState.active = false;
             replayState.pendingRequestId = null;
+            replayState.seekPosition = null;
+            replayState.loadingFrames = false;
+            replayState.displayedFrame = null;
+            clearHistoricalGapView();
             clearReplayVisualState();
             document.getElementById('replayLiveBtn').style.backgroundColor = 'transparent';
             setReplayStatus('已切回实时雷达');
+            updateReplayControls();
         }
 
         function requestReplayCaptures() {
@@ -5356,20 +5609,25 @@
             setReplayStatus(`正在加载 ${position + 1}/${replayState.frames.length} 帧`);
             ws.send(JSON.stringify({
                 type: 'replay', action: 'frame', capture_id: replayState.captureId,
-                record_index: summary.record_index, request_id: requestId
+                record_index: summary.record_index, request_id: requestId,
+                include_intensity: document.getElementById('ppiViewSelect').value === 'intensity',
+                intensity_window: document.getElementById('historicalPpiWindow').value
             }));
             updateReplayControls();
         }
 
         function stopReplay() {
             replayState.playing = false;
+            replayState.playToken++;
             updateReplayControls();
         }
 
         function continueReplayAfterFrame() {
             if (!replayState.playing) return;
+            const token = replayState.playToken;
+            const requestId = replayState.requestId;
             window.setTimeout(() => {
-                if (!replayState.playing) return;
+                if (!replayState.playing || replayState.playToken !== token || replayState.requestId !== requestId) return;
                 if (replayState.position < replayState.frames.length - 1) {
                     requestReplayFrame(replayState.position + 1);
                 } else if (replayState.hasMore) {
@@ -5381,7 +5639,41 @@
             }, 400);
         }
 
+        function advanceReplaySeek() {
+            const position = replayState.seekPosition;
+            if (position === null) return;
+            if (position >= replayState.frames.length && replayState.hasMore) {
+                requestReplayFrames(replayState.frames.length);
+                updateReplayControls();
+                return;
+            }
+            replayState.seekPosition = null;
+            if (position < replayState.frames.length) requestReplayFrame(position);
+            else setReplayStatus('跳转序号超出该采集的总帧数');
+            updateReplayControls();
+        }
+
+        document.getElementById('replaySeekForm').addEventListener('submit', (event) => {
+            event.preventDefault();
+            const position = Number(document.getElementById('replaySeekInput').value) - 1;
+            if (!replayState.active || !replaySocketReady() || !Number.isSafeInteger(position) || position < 0) return;
+            stopReplay();
+            replayState.pendingRequestId = null;
+            replayState.seekPosition = position;
+            advanceReplaySeek();
+        });
         document.getElementById('refreshReplayBtn').addEventListener('click', requestReplayCaptures);
+        document.getElementById('historicalPpiWindow').addEventListener('change', () => {
+            if (!replayState.active || replayState.seekPosition !== null) return;
+            freezeDisplayedReplayFrame();
+            renderHistoricalIntensityPpi(replayState.displayedFrame);
+            requestReplayFrame(replayState.position);
+        });
+        document.getElementById('historicalMaxGapBtn').addEventListener('click', () => {
+            if (!historicalGapView?.largest || replayState.seekPosition !== null) return;
+            freezeDisplayedReplayFrame();
+            document.getElementById('ppiGapEvidence').textContent = describeHistoricalGap(historicalGapView.largest);
+        });
         document.getElementById('replayLiveBtn').addEventListener('click', exitReplayMode);
         document.getElementById('replayCaptureSelect').addEventListener('change', (event) => {
             if (!replaySocketReady()) {
@@ -5393,6 +5685,11 @@
             replayState.frames = [];
             replayState.position = -1;
             replayState.hasMore = false;
+            replayState.loadingFrames = false;
+            replayState.pendingRequestId = null;
+            replayState.seekPosition = null;
+            replayState.displayedFrame = null;
+            document.getElementById('replaySeekInput').value = '';
             if (!replayState.captureId) {
                 exitReplayMode();
                 setReplayStatus('选择已保存采集');
@@ -5400,6 +5697,13 @@
                 return;
             }
             enterReplayMode();
+            if (document.getElementById('ppiViewSelect').value === 'intensity') renderHistoricalIntensityPpi();
+            else {
+                ctx.clearRect(0, 0, canvas.width, canvas.height);
+                drawGrid();
+                drawRangeProfile([]);
+            }
+            updateReplayControls();
             setPanelMode('analysis');
             setReplayStatus('正在读取帧目录...');
             requestReplayFrames(0);
@@ -5684,7 +5988,8 @@
                 lastRangeProfileBinSizeM = null;
                 drawRangeProfile([]);
                 document.getElementById('configPanel').style.display = 'none';
-                stopReplay();
+                if (replayState.active) exitReplayMode();
+                else stopReplay();
                 stopHealthPolling();
                 updateReplayControls();
                 setReplayStatus('连接已断开');
@@ -5868,6 +6173,21 @@
         });
 
         document.getElementById('ppiViewSelect').addEventListener('change', () => {
+            if (replayState.active) {
+                const frame = replayState.displayedFrame;
+                if (document.getElementById('ppiViewSelect').value === 'intensity') {
+                    renderHistoricalIntensityPpi(frame);
+                    if (!frame?.historical_intensity || replayState.pendingRequestId !== null) {
+                        requestReplayFrame(replayState.position);
+                    }
+                } else if (frame) {
+                    clearHistoricalGapView();
+                    renderReplayFrame(frame, true);
+                } else {
+                    clearHistoricalGapView();
+                }
+                return;
+            }
             intensityPpiState.lastRenderAt = 0;
             if (latestCalibrationRadarFrame && !replayState.active) {
                 renderRadarFrame(latestCalibrationRadarFrame);
@@ -5881,7 +6201,8 @@
         function redrawPpiDisplay() {
             ctx.clearRect(0, 0, canvas.width, canvas.height); // 不保留旧方位或旧缩放下的余辉。
             if (document.getElementById('ppiViewSelect').value === 'intensity') {
-                if (!replayState.active) renderIntensityPpiFrame(latestCalibrationRadarFrame || {}, true, false);
+                if (replayState.active) renderHistoricalIntensityPpi(replayState.displayedFrame);
+                else renderIntensityPpiFrame(latestCalibrationRadarFrame || {}, true, false);
             } else {
                 paintPointPpi(lastPointPpiLayers, lastPointPpiLayers ? lastPointPpiReference : PPI_SENSOR_REFERENCE);
             }
@@ -6040,12 +6361,14 @@
                 (data.captures || []).forEach(capture => {
                     const option = document.createElement('option');
                     option.value = capture.id;
+                    option.dataset.frameCount = capture.frames || 0;
                     const quality = capture.writer_error ? '写盘异常' : (capture.dropped_frames ? `丢帧 ${capture.dropped_frames}` : capture.recording_status || '未知状态');
                     option.innerText = `${capture.id} · ${capture.frames || 0} 帧 · ${quality}`;
                     select.appendChild(option);
                 });
                 setReplayStatus(data.captures && data.captures.length ? '选择一个采集开始回放' : '尚无已保存采集');
             } else if (data.type === 'replay_frame_list') {
+                if (!replayState.active || data.capture_id !== replayState.captureId) return;
                 replayState.loadingFrames = false;
                 const incomingFrames = data.frames || [];
                 if (Number(data.offset) === 0) {
@@ -6057,7 +6380,9 @@
                 replayState.hasMore = !!data.has_more && incomingFrames.length > 0;
                 setReplayStatus(replayState.frames.length ? `已加载 ${replayState.frames.length} 帧目录` : '该采集没有可回放帧');
                 updateReplayControls();
-                if (replayState.frames.length && replayState.position < 0) {
+                if (replayState.seekPosition !== null) {
+                    advanceReplaySeek();
+                } else if (replayState.frames.length && replayState.position < 0) {
                     requestReplayFrame(0);
                 } else if (replayState.playing && replayState.position < replayState.frames.length - 1) {
                     requestReplayFrame(replayState.position + 1);
@@ -6068,8 +6393,14 @@
             } else if (data.type === 'replay_frame') {
                 if (!replayState.active || data.capture_id !== replayState.captureId || data.request_id !== replayState.pendingRequestId) return;
                 const frame = data.frame || {};
+                replayState.pendingRequestId = null;
+                replayState.displayedFrame = frame;
                 renderReplayFrame(frame);
-                setReplayStatus(`回放帧 ${replayState.position + 1}/${replayState.frames.length} · 雷达帧 ${frame.frame_num}`);
+                const ordinal = replayState.position + 1;
+                const total = Number(document.getElementById('replayCaptureSelect').selectedOptions[0]?.dataset.frameCount)
+                    || replayState.frames.length;
+                document.getElementById('replaySeekInput').value = ordinal;
+                setReplayStatus(`回放帧 ${ordinal}/${total} · 雷达帧 ${frame.frame_num}`);
                 continueReplayAfterFrame();
             } else if (data.type === 'replay_analysis') {
                 if (data.capture_id !== replayState.captureId) return;

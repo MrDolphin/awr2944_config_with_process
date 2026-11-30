@@ -29,28 +29,53 @@ POINT_COLUMNS = [
     "v_mps", "snr_db", "noise_db",
 ]
 MAGIC_WORD = b"\x02\x01\x04\x03\x06\x05\x08\x07"
+PACKET_HEADER = struct.Struct("<8sIIIIIIII")
+MAX_INDEXED_PACKET_BYTES = 2**20
+
+
+def read_indexed_packet(raw, frame) -> bytes:
+    """Read the frame slice and require the stored packet identity to agree."""
+    number, offset, length = (frame.get(key) for key in ("frame_num", "raw_offset", "raw_length"))
+    if (type(offset) is not int or offset < 0 or type(length) is not int
+            or not PACKET_HEADER.size <= length <= MAX_INDEXED_PACKET_BYTES):
+        raise ValueError(f"frame {number}: invalid raw packet offset {offset} or length {length}")
+    raw.seek(offset)
+    packet = raw.read(length)
+    if len(packet) != length:
+        raise ValueError(f"frame {number} at offset {offset}: raw packet shorter than indexed length")
+    header = PACKET_HEADER.unpack_from(packet)
+    if header[0] != MAGIC_WORD or header[2] != length or header[4] != number:
+        raise ValueError(f"frame {number}: raw packet identity disagrees with index at offset {offset}")
+    return packet
+
+
+def iter_packet_tlvs(packet: bytes):
+    """Yield type, payload offset and length in the recorder's TLV format."""
+    if len(packet) < PACKET_HEADER.size or packet[:8] != MAGIC_WORD:
+        raise ValueError("invalid radar packet header")
+    header = PACKET_HEADER.unpack_from(packet)
+    if header[2] != len(packet):
+        raise ValueError("raw packet length disagrees with radar header")
+    offset = PACKET_HEADER.size
+    for _ in range(header[7]):
+        if offset + 8 > len(packet):
+            raise ValueError(f"truncated TLV header at packet byte {offset}")
+        kind, length = struct.unpack_from("<II", packet, offset)
+        offset += 8
+        if length > len(packet) - offset:
+            raise ValueError(f"truncated TLV payload at packet byte {offset}: "
+                             f"type {kind}, declared {length}, available {len(packet) - offset}")
+        yield kind, offset, length
+        offset += length
 
 
 def extract_range_profile(packet: bytes) -> list[int] | None:
     """Extract TLV type 2 as raw uint16 range bins; no physical calibration."""
-    if len(packet) < 40 or packet[:8] != MAGIC_WORD:
-        raise ValueError("invalid radar packet header")
-    header = struct.unpack_from("<8sIIIIIIII", packet)
-    if header[2] != len(packet):
-        raise ValueError("raw packet length disagrees with radar header")
-    offset = 40
-    for _ in range(header[7]):
-        if offset + 8 > len(packet):
-            raise ValueError("truncated TLV header")
-        kind, length = struct.unpack_from("<II", packet, offset)
-        offset += 8
-        if length > len(packet) - offset:
-            raise ValueError("truncated TLV payload")
+    for kind, offset, length in iter_packet_tlvs(packet):
         if kind == 2:
             if length % 2:
                 raise ValueError("range profile TLV has odd byte length")
             return list(struct.unpack_from(f"<{length // 2}H", packet, offset))
-        offset += length
     return None
 
 

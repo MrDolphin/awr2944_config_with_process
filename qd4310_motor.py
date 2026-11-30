@@ -13,6 +13,20 @@ MIN_RPM = 0.1
 MAX_RPM = 130.0
 
 
+def next_status_poll(start_ns: int, completed_ns: int, period_ns: int) -> tuple[int, int]:
+    """Return the next grid slot and number of skipped slots, without catch-up.
+
+    The caller supplies monotonic ticks; this function performs no sleep or I/O.
+    A slot precisely at completion is available. Older slots are skipped.
+    """
+    if (any(type(tick) is not int for tick in (start_ns, completed_ns, period_ns))
+            or completed_ns < start_ns or period_ns <= 0):
+        raise ValueError("status poll times must be ordered integer ticks with a positive period")
+    following = start_ns + period_ns
+    skipped = max(0, (completed_ns - following + period_ns - 1) // period_ns)
+    return following + skipped * period_ns, skipped
+
+
 def validate_direction(value):
     if value not in ("cw", "ccw"):
         raise ValueError("QD4310 direction must be cw or ccw")

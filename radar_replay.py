@@ -2,12 +2,24 @@
 
 from __future__ import annotations
 
+import base64
 import csv
+import hashlib
 import json
 import math
 import statistics
+from collections import deque
+from itertools import islice
 from pathlib import Path
 from typing import Any, Iterator
+
+from range_profile_axis import range_profile_bin_size_m
+from scan_revolutions import analyze_revolutions
+from tools.register_scan_capture import iter_packet_tlvs, read_indexed_packet
+
+
+HISTORICAL_WINDOW_RECORDS = 512
+MAX_PROFILE_BYTES = 4096
 
 
 class CaptureAccessError(ValueError):
@@ -48,17 +60,151 @@ class CaptureCatalog:
                 captures.append({"id": path.name, "invalid": True, "frames": 0})
         return captures
 
-    def get_frame(self, capture_id: Any, record_index: Any) -> dict[str, Any]:
+    def get_frame(self, capture_id: Any, record_index: Any, *, include_intensity: bool = False,
+                  intensity_window: str = "rolling") -> dict[str, Any]:
         capture_dir = self._resolve_capture(capture_id)
         try:
             expected_index = int(record_index)
         except (TypeError, ValueError) as exc:
             raise CaptureAccessError("record index must be an integer") from exc
-        for frame in self._iter_frame_records(capture_dir):
+        window = deque(maxlen=HISTORICAL_WINDOW_RECORDS) if include_intensity else None
+        frames = self._iter_frame_records(capture_dir)
+        for frame in frames:
+            if window is not None:
+                window.append(frame)
             if frame.get("record_index") == expected_index:
                 frame["points"] = self._read_points(capture_dir, expected_index)
+                if window is not None:
+                    records = list(window)
+                    if intensity_window == "fixed_zero":
+                        records.extend(islice(frames, HISTORICAL_WINDOW_RECORDS))
+                    frame["historical_intensity"] = self._historical_intensity(
+                        capture_dir, records, frame, fixed_zero=intensity_window == "fixed_zero"
+                    )
                 return frame
         raise CaptureAccessError("frame not found")
+
+    def _historical_intensity(self, path: Path, records: list[dict[str, Any]], selected: dict,
+                              *, fixed_zero: bool) -> dict[str, Any]:
+        anchor = next(i for i, row in enumerate(records) if row is selected)
+        start, end = 0, len(records)
+        # Do not join across a restart (uint32 wrap is not a restart).
+        for i in range(anchor, 0, -1):
+            if not _ordered_archive_pair(records[i - 1], records[i]):
+                start = i
+                break
+        for i in range(anchor + 1, len(records)):
+            if not _ordered_archive_pair(records[i - 1], records[i]):
+                end = i
+                break
+        records = records[start:end]
+        result = dict(selected_status="raw_unavailable", selected_profile_u16le=None,
+                      selected_registration_status=None, bin_size_m=None, spokes=[],
+                      max_internal_gap_deg=None, gap_frames=None, internal_gaps=[],
+                      time_basis=None, window_limit=HISTORICAL_WINDOW_RECORDS)
+        result["window"] = dict(mode="fixed_zero" if fixed_zero else "rolling", complete=False,
+                                start_record_index=selected["record_index"], end_record_index=selected["record_index"])
+        raw_path = _archive_file(path, "frames.tlv")
+        if raw_path is None:
+            return result
+        events = _historical_angles(path, {_record_identity(frame) for frame in records})
+        direction = 0
+        if fixed_zero:
+            records, complete, direction = _fixed_zero_records(records, selected, events)
+            result["window"]["complete"] = complete
+        try:
+            config = self._read_metadata(path).get("active_config")
+        except (OSError, ValueError):
+            config = None
+        cfg = config.get("content") if isinstance(config, dict) else None
+        if not isinstance(cfg, str) or hashlib.sha256(cfg.encode("utf-8")).hexdigest() != config.get("sha256"):
+            cfg = None
+
+        previous = None
+        travel = 0.0
+        gaps = []
+        interval_records = []
+        counts = {"malformed_packet": 0, "tlv2_missing": 0, "angle_unavailable": 0,
+                  "registration_rejected": 0, "incompatible_profile": 0}
+        profile_length = None
+        with raw_path.open("rb") as raw:
+            for frame in reversed(records):
+                key = _record_identity(frame)
+                event = events.get(key)
+                event_status = event.get("status") if event else None
+                if not isinstance(event_status, str):
+                    event_status = None
+                angle = event.get("yaw_deg") if event_status == "registered" else None
+                yaw = _finite_number(angle) if type(angle) in (int, float) else None
+                if yaw is not None:
+                    yaw %= 360.0
+                    if previous is not None:
+                        last_yaw, last_key, last_event = previous
+                        # Across a long gap, the shortest arc could hide a turn.
+                        speeds = (_finite_number(e.get("max_possible_rpm")) or 130.0 for e in (event, last_event))
+                        if not fixed_zero and (_angle_context(event) != _angle_context(last_event)
+                                or (last_key[1] - key[1]) * 6 * max(130.0, *speeds) >= 180):
+                            break
+                        step = (last_yaw - yaw + 180) % 360 - 180
+                        sign = 1 if step > 0 else -1 if step < 0 else 0
+                        if not fixed_zero and sign and direction and sign != direction:
+                            break
+                        direction = direction or sign
+                        travel += max(0.0, direction * step)
+                        if not fixed_zero and travel >= 360 - 1e-8:
+                            break
+                    previous = yaw, key, event
+                    if result["time_basis"] is None:
+                        result["time_basis"] = event.get("time_basis")
+
+                status, profile = _historical_profile(raw, frame)
+                if profile:
+                    profile_length = profile_length or len(profile)
+                    if len(profile) != profile_length:
+                        status, profile = "incompatible_profile", None
+                    else:
+                        status = ("registered" if yaw is not None else
+                                  "registration_rejected" if event_status not in (None, "", "registered")
+                                  else "angle_unavailable")
+                encoded = base64.b64encode(profile).decode("ascii") if profile else None
+                if frame is selected:
+                    result.update(selected_status=status, selected_profile_u16le=encoded,
+                                  selected_registration_status=event_status)
+                if status in counts:
+                    counts[status] += 1
+                result["window"]["start_record_index"] = frame["record_index"]
+                if frame is records[-1]:
+                    result["window"]["end_record_index"] = frame["record_index"]
+                if profile and yaw is not None:
+                    spokes = result["spokes"]
+                    if spokes:
+                        later = spokes[-1]
+                        # Track sweep travel too: a long real gap must not be reported as its complement.
+                        if travel > later["travel"]:
+                            gaps.append(dict(start_deg=yaw, end_deg=later["yaw_deg"], direction=direction,
+                                             width_deg=travel - later["travel"],
+                                             start_frame_num=frame["frame_num"], end_frame_num=later["frame_num"],
+                                             start_record_index=frame["record_index"], end_record_index=later["record_index"],
+                                             evidence=_archive_gap_evidence(frame, later, interval_records)))
+                    spokes.append(dict(frame_num=frame["frame_num"], record_index=frame["record_index"],
+                                       yaw_deg=yaw, profile_u16le=encoded, travel=travel))
+                    interval_records.clear()
+                elif result["spokes"]:
+                    row = dict(frame_num=frame["frame_num"], record_index=frame["record_index"], status=status)
+                    if status == "registration_rejected":
+                        row["reason"] = event_status
+                    interval_records.append(row)
+        result["spokes"].reverse()
+        for spoke in result["spokes"]:
+            del spoke["travel"]
+        if gaps:
+            largest = max(gaps, key=lambda item: item["width_deg"])
+            result.update(max_internal_gap_deg=largest["width_deg"],
+                          gap_frames=[largest["start_frame_num"], largest["end_frame_num"]],
+                          internal_gaps=list(reversed(gaps)))
+        result["bin_size_m"] = range_profile_bin_size_m(cfg, profile_length // 2) if profile_length else None
+        result["unpainted_records"] = counts
+        return result
 
     def get_analysis(self, capture_id: Any) -> dict[str, Any]:
         """Build bounded, display-ready quality metrics for one recorded capture."""
@@ -232,6 +378,125 @@ def _finite_number(value: Any) -> float | None:
     except (TypeError, ValueError):
         return None
     return number if math.isfinite(number) else None
+
+
+def _archive_file(path: Path, name: str) -> Path | None:
+    candidate = path / name
+    return candidate if not candidate.is_symlink() and candidate.is_file() and candidate.resolve().parent == path else None
+
+
+def _record_identity(frame: dict) -> tuple[int, float] | None:
+    number, stamp = frame.get("frame_num"), frame.get("host_monotonic_s")
+    if (type(number) is int and 0 <= number < 2**32 and type(stamp) in (int, float)
+            and math.isfinite(stamp)):
+        return number, stamp
+    return None
+
+
+def _ordered_archive_pair(left: dict, right: dict) -> bool:
+    a, b = _record_identity(left), _record_identity(right)
+    return bool(a and b and b[1] > a[1] and 0 < (b[0] - a[0]) % 2**32 < 2**31)
+
+
+def _fixed_zero_records(records: list[dict], selected: dict, events: dict) -> tuple[list[dict], bool, int]:
+    """Select the archived zero-to-zero segment containing the chosen record."""
+    anchor = _record_identity(selected)
+    if anchor is None:
+        return [selected], False, 0
+    observed = []
+    for index, row in enumerate(records):
+        event = events.get(_record_identity(row))
+        angle = event.get("yaw_deg") if event and event.get("status") == "registered" else None
+        if type(angle) in (int, float) and math.isfinite(angle):
+            observed.append((index, event))
+    if not observed:
+        return [selected], False, 0
+    max_rpm = max([130.0] + [(_finite_number(e.get("max_possible_rpm")) or 130.0) for _, e in observed])
+    # Infer direction locally from recorded yaw, not from the encoder sign/command.
+    deltas = []
+    for (_, a), (_, b) in zip(observed, observed[1:]):
+        dt = b["host_monotonic_s"] - a["host_monotonic_s"]
+        step = (b["yaw_deg"] - a["yaw_deg"] + 180) % 360 - 180
+        if _angle_context(a) == _angle_context(b) and dt * 6 * max_rpm < 180 and 1e-6 < abs(step) < 180:
+            deltas.append((abs((a["host_monotonic_s"] + b["host_monotonic_s"]) / 2 - anchor[1]), step))
+    direction = -1 if deltas and min(deltas, key=lambda pair: pair[0])[1] < 0 else 1
+    # Broad offline step bound retains visible gaps. The ambiguity guard in
+    # analyze_revolutions still rejects intervals that could span half a turn.
+    turns = analyze_revolutions([event for _, event in observed], direction=direction,
+                                max_interval_s=1.0, max_step_deg=179.999, max_possible_rpm=max_rpm)["turns"]
+    anchor_index = next(i for i, row in enumerate(records) if row is selected)
+    for i, turn in enumerate(turns):
+        indices = turn["event_indices"]
+        start = observed[indices[0]][0]
+        end = observed[indices[-1]][0] + 1
+        if i == 0:
+            start = 0
+        if i + 1 == len(turns):
+            end = len(records)
+        elif turns[i + 1]["segment"] == turn["segment"]:
+            end = observed[turns[i + 1]["event_indices"][0]][0]
+        if start <= anchor_index < end:
+            if end - start > HISTORICAL_WINDOW_RECORDS:
+                start = max(start, anchor_index - HISTORICAL_WINDOW_RECORDS + 1)
+                end = min(end, start + HISTORICAL_WINDOW_RECORDS)
+                return records[start:end], False, direction
+            return records[start:end], turn["complete"], direction
+    return [selected], False, direction
+
+
+def _archive_gap_evidence(earlier: dict, later: dict, reverse_records: list[dict]) -> dict:
+    records = list(reversed(reverse_records))
+    numbers = [earlier["frame_num"], *(row["frame_num"] for row in records), later["frame_num"]]
+    steps = [(b - a) % 2**32 for a, b in zip(numbers, numbers[1:])]
+    observed = all(0 < step < 100000 for step in steps)
+    missing = []
+    if observed:
+        # Same guard and bounded example list as live_scan's gap evidence.
+        for before, step in zip(numbers, steps):
+            missing.extend((before + i) % 2**32 for i in range(1, min(step, 17 - len(missing))))
+    return dict(interval_observed=observed, raw_missing_frame_numbers=missing,
+                raw_missing_count=sum(step - 1 for step in steps) if observed else None,
+                records=records)
+
+
+def _angle_context(event: dict) -> tuple:
+    return tuple(event.get(key) for key in (
+        "time_basis", "registration_direction", "registration_zero_deg",
+        "registration_mounting_yaw_deg", "registration_mounting_roll_deg", "rf_time_calibrated",
+    ))
+
+
+def _historical_angles(path: Path, wanted: set) -> dict:
+    events = {}
+    source = _archive_file(path, "live_registration.jsonl")
+    if source is not None:
+        with source.open(encoding="utf-8") as handle:
+            for line in handle:
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                key = _record_identity(event) if isinstance(event, dict) else None
+                if key is not None and key in wanted:
+                    events[key] = None if key in events else event
+    return events
+
+
+def _historical_profile(raw, frame: dict) -> tuple[str, bytes | None]:
+    try:
+        packet = read_indexed_packet(raw, frame)
+        tlvs = list(iter_packet_tlvs(packet))
+        profiles = [(offset, size) for kind, offset, size in tlvs if kind == 2]
+        if [kind for kind, _, _ in tlvs] != frame.get("tlv_types") or len(profiles) > 1:
+            raise ValueError("inconsistent TLV index")
+        if not profiles:
+            return "tlv2_missing", None
+        offset, size = profiles[0]
+        if not 0 < size <= MAX_PROFILE_BYTES or size % 2:
+            raise ValueError("invalid TLV2 payload size")
+        return "valid", packet[offset:offset + size]
+    except ValueError:
+        return "malformed_packet", None
 
 
 def _empty_point_metrics() -> dict[str, list[float]]:

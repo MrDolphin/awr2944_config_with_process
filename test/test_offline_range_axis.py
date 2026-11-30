@@ -1,6 +1,11 @@
 """Pure, offline checks for a capture's *theoretical* TLV2 distance axis."""
 
 import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
 import unittest
 
 from tools.offline_range_axis import diagnose_capture_range_axis
@@ -26,6 +31,41 @@ def metadata(content=CFG, *, sha=None):
 
 
 class OfflineRangeAxisTests(unittest.TestCase):
+    def test_read_only_cli_separates_200m_filter_15m_display_and_tlv2_axis(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "capture.json"
+            payload = json.dumps(metadata(CFG.replace(" 0 3.5", " 0 200"))).encode()
+            source.write_bytes(payload)
+            cmd = [sys.executable, "-B", "-m", "tools.offline_range_axis", "--metadata",
+                   str(source), "--ppi-radius-m", "15", "--tlv2-bins"]
+            for count in (512, 256):
+                with self.subTest(count=count):
+                    result = subprocess.run([*cmd, str(count)], capture_output=True, text=True, check=True)
+                    report = json.loads(result.stdout)
+                    self.assertEqual(report["configured_detection_filter_m"], [0.0, 200.0])
+                    self.assertEqual(report["requested_ppi_radius_m"], 15)
+                    self.assertFalse(report["physical_detection_verified"])
+                    self.assertEqual(report["tlv2_axis"]["tlv2_bin_count"], count)
+                    if count == 512:
+                        self.assertAlmostEqual(report["tlv2_axis"]["range_bin_size_m"], 0.02791524)
+                        self.assertLess(report["tlv2_axis"]["last_tlv2_bin_m"], 15)
+                        self.assertEqual(report["effective_live_tlv2_ppi_radius_m"], 15)
+                        self.assertLess(report["effective_historical_tlv2_ppi_radius_m"], 15)
+                    else:
+                        self.assertIsNone(report["effective_live_tlv2_ppi_radius_m"])
+                        self.assertIsNone(report["effective_historical_tlv2_ppi_radius_m"])
+                        self.assertEqual(report["tlv2_axis"]["range_axis"], "bin_index_uncalibrated")
+                        self.assertEqual(report["range_profile_axis_last_coordinate"], 255)
+            self.assertEqual(source.read_bytes(), payload)
+
+    def test_report_does_not_trust_corrupt_metadata_or_default_to_metres(self):
+        from tools.offline_range_axis import describe_range_domains
+
+        report = describe_range_domains(metadata(sha="0" * 64), 512, 15)
+        self.assertIsNone(report["configured_detection_filter_m"])
+        self.assertIsNone(report["effective_live_tlv2_ppi_radius_m"])
+        self.assertEqual(report["range_profile_axis_last_coordinate"], 511)
+
     def test_real_adc_cfg_produces_theoretical_axis_not_detection_claim(self):
         result = diagnose_capture_range_axis(metadata(), 512)
         step = 299_792_458 * 13_349_000 / (2 * 70e12 * 1024)

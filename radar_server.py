@@ -1515,7 +1515,13 @@ async def handle_client(websocket):
                                     "type": "replay_capture_list", "captures": capture_catalog.list_captures()
                                 }))
                             elif action == "frame":
-                                frame = capture_catalog.get_frame(cmd.get("capture_id"), cmd.get("record_index"))
+                                selection = cmd.get("capture_id"), cmd.get("record_index")
+                                if cmd.get("include_intensity") is True:
+                                    window = "fixed_zero" if cmd.get("intensity_window") == "fixed_zero" else "rolling"
+                                    frame = await asyncio.to_thread(capture_catalog.get_frame, *selection,
+                                                                    include_intensity=True, intensity_window=window)
+                                else:
+                                    frame = capture_catalog.get_frame(*selection)
                                 await websocket.send(json.dumps({
                                     "type": "replay_frame", "capture_id": cmd.get("capture_id"),
                                     "request_id": cmd.get("request_id"), "frame": frame

@@ -14,13 +14,12 @@ import json
 import math
 from pathlib import Path
 import statistics
-import struct
 
 from live_scan import LiveScanAssembler
 from scan_registration import AngleSample, estimate_frame_yaw
 from scan_revolutions import analyze_revolutions
 from tools.analyze_scan_timing import analyze_records, frame_period_from_metadata
-from tools.register_scan_capture import MAGIC_WORD, extract_range_profile
+from tools.register_scan_capture import extract_range_profile, read_indexed_packet
 
 
 def _counter_indices(frames):
@@ -177,7 +176,7 @@ def compare_live_turns(frames, motor_samples, *, period_ms, direction,
                                  mounting_yaw_deg=mounting_yaw_deg,
                                  mounting_roll_deg=0,
                                  experimental_frame_period_ms=period)
-        turns, statuses = [], Counter()
+        turns, statuses, map_resets = [], Counter(), Counter()
         registered_tlv2 = {}
         for stamp, kind, row in stream:
             if kind == 0:
@@ -194,11 +193,14 @@ def compare_live_turns(frames, motor_samples, *, period_ms, direction,
                 key = event['frame_num'], event['host_monotonic_s']
                 if event['status'] == 'registered' and key in tlv2_ids:
                     registered_tlv2[key] = event['yaw_deg']
+            map_resets.update(event['reason'] for event in scan.drain_map_resets())
         pending = len(frames) - sum(statuses.values())
         if pending:
             statuses['unresolved_at_capture_end'] = pending
         report[label] = dict(time_basis=scan.time_basis, rf_time_calibrated=False,
                              complete_turns=turns, frame_status_counts=dict(statuses),
+                             map_reset_count=sum(map_resets.values()),
+                             map_reset_reasons=dict(map_resets),
                              registered_tlv2_lines=len(registered_tlv2))
         yaws[label] = registered_tlv2
     host, counter = yaws['host_parse'], yaws['counter_estimate']
@@ -236,21 +238,13 @@ def verify_live_replay_profiles(frames, raw):
     """Join the binary packets to their index; invalid TLV2 cannot create a spoke."""
     checked = []
     for frame in frames:
-        offset, length = frame.get('raw_offset'), frame.get('raw_length')
-        if (type(offset) is not int or type(length) is not int or
-                offset < 0 or not 40 <= length <= 2**20):
-            raise ValueError('live replay found an invalid raw packet offset or length')
-        raw.seek(offset)
-        packet = raw.read(length)
-        if (len(packet) != length or packet[:8] != MAGIC_WORD
-                or struct.unpack_from('<I', packet, 12)[0] != length
-                or struct.unpack_from('<I', packet, 20)[0] != frame['frame_num']):
-            raise ValueError(f'raw packet identity disagrees with index at offset {offset}')
+        offset = frame.get('raw_offset')
+        packet = read_indexed_packet(raw, frame)
         try:
             profile = extract_range_profile(packet)
-        except ValueError:
+        except ValueError as error:
             if 2 not in frame.get('tlv_types', []):
-                raise
+                raise ValueError(f"frame {frame['frame_num']} at offset {offset}: {error}") from error
             profile = None
         if profile is not None and 2 not in frame.get('tlv_types', []):
             raise ValueError(f'raw TLV2 is missing from the index at offset {offset}')
