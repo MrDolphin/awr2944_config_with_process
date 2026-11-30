@@ -3720,9 +3720,9 @@
                 seen.add(spoke.seq);
                 changed = true;
             }
-            // Keep more than one 400-spoke revolution, but bound memory when the motor stops.
-            if (intensityPpiState.spokes.length > 512) {
-                intensityPpiState.spokes.splice(0, intensityPpiState.spokes.length - 512);
+            // Match the default live scan capacity and bound memory when the motor stops.
+            if (intensityPpiState.spokes.length > 1024) {
+                intensityPpiState.spokes.splice(0, intensityPpiState.spokes.length - 1024);
                 changed = true;
             }
             return changed;
@@ -4729,7 +4729,7 @@
             coverage.textContent = data ? `${windowLabel}${windowIndex} · 窗口内部最大角间隔 ${gap} · ${clock}（非 RF 采集时间）` +
                 (skipped ? ` · 坏包 ${skipped.malformed_packet} / TLV2 缺失 ${skipped.tlv2_missing} / 配准拒绝 ${skipped.registration_rejected} / 无可靠方位 ${skipped.angle_unavailable}` : '')
                 : '未加载历史方位证据 · 不使用实时数据填充';
-            coverage.title = '滚动窗口截至所选帧；固定零位圈可包含同圈中更晚的记录。最多绘制 512 条索引记录。内部角间隔不包含窗口首尾之间的扇区；外圈短刻度是录制采样位置，并非波束覆盖。';
+            coverage.title = '滚动窗口截至所选帧；固定零位圈可包含同圈中更晚的记录。最多绘制 1024 条索引记录。内部角间隔不包含窗口首尾之间的扇区；外圈短刻度是录制采样位置，并非波束覆盖。';
             document.getElementById('frameDisplay').innerText = frame ? `回放 #${frame.frame_num}` : '回放 --';
             setPointsDisplay(`历史 TLV2 ${spokes.length} 条方位线`);
             document.getElementById('targetsDisplay').innerText = '离线强度';

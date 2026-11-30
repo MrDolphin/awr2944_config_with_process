@@ -892,24 +892,28 @@ class RadarAppTests(unittest.TestCase):
             self.assertLess(result["gap"], 60, result)
             browser.close()
 
-    def test_intensity_ppi_keeps_four_hundred_measured_spokes(self):
+    def test_intensity_ppi_keeps_latest_1024_measured_spokes(self):
         page_url = (Path(__file__).resolve().parents[1] / "radar_app.html").as_uri()
         with sync_playwright() as playwright:
             browser = self._new_browser(playwright)
             page = browser.new_page(viewport={"width": 1440, "height": 900})
             page.goto(page_url, wait_until="networkidle")
             observed = page.evaluate("""() => {
-                const spokes = Array.from({length: 400}, (_, index) => ({
-                    seq: index + 1, yaw_deg: index * 0.8,
+                const spokes = Array.from({length: 1025}, (_, index) => ({
+                    seq: index + 1, yaw_deg: index * 0.25,
                     range_profile: [100, 200, 300], range_profile_bin_size_m: 0.05,
                 }));
-                ingestIntensityPpi({generation: 'test-400', oldest_seq: 1, spokes});
-                return [intensityPpiState.spokes.length,
-                    intensityPpiState.spokes[0].seq,
-                    intensityPpiState.spokes.at(-1).seq];
+                let start = 0;
+                return [400, 600, 1024, 1025].map(end => {
+                    ingestIntensityPpi({generation: 'capacity-test', oldest_seq: 1, spokes: spokes.slice(start, end)});
+                    start = end;
+                    return intensityPpiState.spokes.map(spoke => spoke.seq);
+                });
             }""")
-            self.assertEqual(observed, [400, 1, 400])
             browser.close()
+        for count, sequences in zip((400, 600, 1024, 1025), observed, strict=True):
+            with self.subTest(spokes=count):
+                self.assertEqual(sequences, list(range(max(1, count - 1023), count + 1)))
 
     def test_adaptive_ppi_contrast_separates_local_echo_from_range_pedestal(self):
         page_url = (Path(__file__).resolve().parents[1] / "radar_app.html").as_uri()
@@ -1980,6 +1984,7 @@ class RadarAppTests(unittest.TestCase):
             self.assertIn("回放 #102", page.locator("#frameDisplay").text_content())
             self.assertIn("12.00°", page.locator("#ppiCoverageStatus").text_content())
             self.assertIn("100→102", page.locator("#ppiCoverageStatus").text_content())
+            self.assertIn("最多绘制 1024 条索引记录", page.locator("#ppiCoverageStatus").get_attribute("title"))
             self.assertIn("距离格", page.locator("#intensityPpiStatus").text_content())
             pixels = page.evaluate("canvas.toDataURL()")
             page.locator("#replaySeekInput").fill("1")

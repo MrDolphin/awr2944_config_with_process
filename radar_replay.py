@@ -18,7 +18,7 @@ from scan_revolutions import analyze_revolutions
 from tools.register_scan_capture import iter_packet_tlvs, read_indexed_packet
 
 
-HISTORICAL_WINDOW_RECORDS = 512
+HISTORICAL_WINDOW_RECORDS = 1024
 MAX_PROFILE_BYTES = 4096
 
 

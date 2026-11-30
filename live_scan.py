@@ -34,9 +34,9 @@ class LiveScanAssembler:
         stale_after_s: float = 1.0,
         max_pending_frames: int = 16,
         max_frame_points: int = 2048,
-        max_map_frames: int = 512,
+        max_map_frames: int = 1024,
         max_map_points: int = 6000,
-        max_profile_spokes: int = 512,
+        max_profile_spokes: int = 1024,
         max_event_backlog: int = 2048,
         experimental_frame_period_ms: float | None = None,
     ) -> None:

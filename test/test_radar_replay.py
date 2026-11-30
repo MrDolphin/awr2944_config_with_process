@@ -166,37 +166,60 @@ class HistoricalIntensityTests(unittest.TestCase):
             {"record_index": 5, "frame_num": 105, "status": "tlv2_missing"},
         ])
 
-    def test_fixed_zero_turn_is_frozen_between_recorded_crossings(self):
+    def write_registered_profiles(self, count, yaw_at, *, first_frame=100, rate_hz=200):
         packet_header = struct.Struct("<8sIIIIIIII")
         tlv = struct.pack("<II", 2, len(self.profile)) + self.profile
         length = packet_header.size + len(tlv)
         raw, records, events = bytearray(), [], []
-        for index in range(100):
-            number = ((2**32 - 10) + index) % 2**32
-            stamp = 5 + index / 50
+        for index in range(count):
+            number = (first_frame + index) % 2**32
+            stamp = 5 + index / rate_hz
             raw += packet_header.pack(b"\x02\x01\x04\x03\x06\x05\x08\x07", 1, length, 0, number, 0, 0, 1, 0)
             raw += tlv
             records.append(dict(record_index=index, frame_num=number, host_monotonic_s=stamp,
                                 raw_offset=index * length, raw_length=length, tlv_types=[2]))
-            events.append(dict(frame_num=number, host_monotonic_s=stamp, yaw_deg=(350 + 5*index) % 360,
+            events.append(dict(frame_num=number, host_monotonic_s=stamp, yaw_deg=yaw_at(index),
                                status="registered", time_basis="host_packet_parse_monotonic"))
         (self.capture / "frames.tlv").write_bytes(raw)
         for filename, rows in (("frames.jsonl", records), ("live_registration.jsonl", events)):
             (self.capture / filename).write_text("".join(json.dumps(row) + "\n" for row in rows))
 
-        def fixed(i):
-            return self.catalog.get_frame(self.capture.name, i, include_intensity=True,
-                                          intensity_window="fixed_zero")["historical_intensity"]
+    def fixed_history(self, index):
+        return self.catalog.get_frame(self.capture.name, index, include_intensity=True,
+                                      intensity_window="fixed_zero")["historical_intensity"]
 
-        first = fixed(2)
+    def test_rolling_window_keeps_up_to_1024_indexed_profiles(self):
+        self.write_registered_profiles(1025, lambda index: index * 0.25)
+        for count in (600, 1024, 1025):
+            with self.subTest(records=count):
+                history = self.history(count - 1)
+                start = max(0, count - 1024)
+                self.assertEqual([s["record_index"] for s in history["spokes"]], list(range(start, count)))
+                self.assertEqual(history["window_limit"], 1024)
+                self.assertEqual(history["window"]["start_record_index"], start)
+                self.assertEqual(history["window"]["end_record_index"], count - 1)
+
+    def test_fixed_zero_turn_is_complete_only_if_it_fits_in_1024_records(self):
+        for count in (1024, 1025):
+            with self.subTest(records=count):
+                self.write_registered_profiles(count + 2, lambda index: ((index - 1) % count) * 360 / count)
+                history = self.fixed_history(600)
+                self.assertEqual([s["record_index"] for s in history["spokes"]], list(range(1, 1025)))
+                self.assertEqual(history["window"], {"mode": "fixed_zero", "complete": count == 1024,
+                                                     "start_record_index": 1, "end_record_index": 1024})
+
+    def test_fixed_zero_turn_is_frozen_between_recorded_crossings(self):
+        self.write_registered_profiles(100, lambda index: (350 + 5 * index) % 360,
+                                       first_frame=2**32 - 10, rate_hz=50)
+        first = self.fixed_history(2)
         self.assertEqual(first["window"], {"mode": "fixed_zero", "complete": True,
                                            "start_record_index": 2, "end_record_index": 73})
         self.assertEqual([s["record_index"] for s in first["spokes"]], list(range(2, 74)))
-        self.assertEqual(fixed(50)["spokes"], first["spokes"])
+        self.assertEqual(self.fixed_history(50)["spokes"], first["spokes"])
         self.assertEqual(self.history(50)["spokes"][-1]["record_index"], 50)
-        self.assertFalse(fixed(1)["window"]["complete"])
-        self.assertFalse(fixed(85)["window"]["complete"])
-        self.assertEqual(fixed(85)["spokes"][-1]["record_index"], 99)
+        self.assertFalse(self.fixed_history(1)["window"]["complete"])
+        self.assertFalse(self.fixed_history(85)["window"]["complete"])
+        self.assertEqual(self.fixed_history(85)["spokes"][-1]["record_index"], 99)
 
 
 if __name__ == "__main__":
