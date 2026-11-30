@@ -1,0 +1,161 @@
+[
+  {
+    "name": "radome_upper_dome.stl",
+    "status": "Error.NoError",
+    "triangles": 4934,
+    "volume_cm3": 544.51,
+    "bounds_min_mm": [
+      -116.0,
+      -110.5,
+      0.0
+    ],
+    "bounds_max_mm": [
+      116.0,
+      110.5,
+      240.0
+    ],
+    "size_mm": [
+      232.0,
+      221.0,
+      240.0
+    ],
+    "fits_bambu_p2s_256": true
+  },
+  {
+    "name": "radome_upper_dome_halfwave.stl",
+    "status": "Error.NoError",
+    "triangles": 4938,
+    "volume_cm3": 442.11,
+    "bounds_min_mm": [
+      -116.0,
+      -110.5,
+      0.0
+    ],
+    "bounds_max_mm": [
+      116.0,
+      110.5,
+      240.0
+    ],
+    "size_mm": [
+      232.0,
+      221.0,
+      240.0
+    ],
+    "fits_bambu_p2s_256": true
+  },
+  {
+    "name": "radome_base_plate.stl",
+    "status": "Error.NoError",
+    "triangles": 9638,
+    "volume_cm3": 496.84,
+    "bounds_min_mm": [
+      -122.0,
+      -122.0,
+      0.0
+    ],
+    "bounds_max_mm": [
+      122.0,
+      122.0,
+      24.5
+    ],
+    "size_mm": [
+      244.0,
+      244.0,
+      24.5
+    ],
+    "fits_bambu_p2s_256": true
+  },
+  {
+    "name": "motor_pedestal_bridge.stl",
+    "status": "Error.NoError",
+    "triangles": 1776,
+    "volume_cm3": 21.64,
+    "bounds_min_mm": [
+      -35.36,
+      -35.36,
+      0.0
+    ],
+    "bounds_max_mm": [
+      35.36,
+      35.36,
+      28.0
+    ],
+    "size_mm": [
+      70.71,
+      70.71,
+      28.0
+    ],
+    "fits_bambu_p2s_256": true
+  },
+  {
+    "name": "radar_rotor_bracket.stl",
+    "status": "Error.NoError",
+    "triangles": 1552,
+    "volume_cm3": 32.39,
+    "bounds_min_mm": [
+      -34.0,
+      -21.0,
+      0.0
+    ],
+    "bounds_max_mm": [
+      34.0,
+      21.0,
+      68.0
+    ],
+    "size_mm": [
+      68.0,
+      42.0,
+      68.0
+    ],
+    "fits_bambu_p2s_256": true
+  },
+  {
+    "name": "rf_test_coupons.stl",
+    "status": "Error.NoError",
+    "triangles": 1080,
+    "volume_cm3": 52.64,
+    "bounds_min_mm": [
+      -121.0,
+      -82.0,
+      0.0
+    ],
+    "bounds_max_mm": [
+      121.0,
+      82.0,
+      2.35
+    ],
+    "size_mm": [
+      242.0,
+      164.0,
+      2.35
+    ],
+    "fits_bambu_p2s_256": true
+  },
+  {
+    "name": "radome_assembly.stl",
+    "status": "Error.NoError",
+    "triangles": 17890,
+    "volume_cm3": 1160.14,
+    "bounds_min_mm": [
+      -122.0,
+      -122.0,
+      0.0
+    ],
+    "bounds_max_mm": [
+      122.0,
+      122.0,
+      250.0
+    ],
+    "size_mm": [
+      244.0,
+      244.0,
+      250.0
+    ],
+    "fits_bambu_p2s_256": true,
+    "interference_checks": {
+      "base_vs_dome_dropin_0deg_mm3": 0.0,
+      "base_vs_dome_locked_minus30deg_mm3": 0.0,
+      "base_vs_motor_bridge_mm3": -0.0
+    }
+  }
+]
