@@ -100,10 +100,12 @@
   - **回归命令**：使用 `.venv\Scripts\python.exe -B -m unittest discover -s test -p <文件名> -v` 分别运行 `test_tcp_rpf1_source.py`、`test_profile_stream.py`、`test_radar_server_serial.py`、`test_radar_health.py`、`test_live_scan.py`，共 76 项通过。全量 553 项中 551 项通过，2 项因 Windows 符号链接权限跳过，耗时 160.941 s。
   - **硬件验收**：本次使用本机 TCP 回环、模拟串口和模拟编码器。J9 实机链路及板端采集时标待现场验证。
 
-- [ ] **P4.2 IMU/GNSS 航向去畸变与强度航迹相机投影**
-  - **目标文件**：`scan_registration.py`、`live_scan.py`、`radar_server.py`、相关测试
-  - **实施内容**：在 `scan_registration.py` 增加可选外部航向插值补偿 `yaw_world = yaw_turntable + heading_imu(t)`（默认关闭，缺新鲜姿态时不伪造补偿），并将 P2.3 强度航迹统一接入 `camera_projection_metadata` 门控流程。
-  - **验收命令**：运行 `test_scan_registration.py`、`test_live_scan.py`、`test_radar_camera_replay.py`。
+- [x] **P4.2 IMU/GNSS 航向去畸变与强度航迹相机投影**（`f7eab2e`）
+  - **航向补偿**：`registration_heading_compensation_enabled` 默认关闭。启用后，外部源通过 `add_live_heading_sample()` 提交同一主机单调时钟上的样本。配准时采用最短弧括区插值，默认样本最大间隔 `0.2 s`、最大单步 `45°`。缺测、过期、超限拒绝该帧，时间倒退清空滚动地图。配准事件、TLV2 spoke 和快照报告转台方位、船体航向及补偿状态。
+  - **相机投影**：`camera_projection_metadata()` 与离线回放共享强度航迹坐标变换，沿用各自点云的标定、同步、尺寸及固定相机姿态门控。确认米制航迹采用 `z = 0 m` 的水平面假设。固定相机使用船体系航迹，随动相机还需逆转台姿态。世界系航迹须由生产端提供当前帧对齐的 `heading_deg`。如提供 `heading_status`，须为 `fresh`。回放报告新增 `projected_tracks`。
+  - **软件实测**：合成 `359° → 1°` 样本的中点为 `0°`。模拟船体转向时，两帧独立配准的静止目标世界方位均为 `30°`。离线相机夹具中，固定和随动相机的确认航迹分别落在 `(22, 24)` 与 `(42, 24)` 像素，深度均为 `4 m`。标定、同步、尺寸或姿态门控拒绝时，相关航迹投影为空。
+  - **回归命令**：使用 `.venv\Scripts\python.exe -B -m unittest discover -s test -p <文件名> -v` 分别运行 `test_scan_registration.py`、`test_live_scan.py`、`test_radar_camera_replay.py`、`test_radar_camera_projection.py`、`test_sensor_pose.py`、`test_polar_target_tracker.py`、`test_radar_server_serial.py`，共 97 项通过。全量 562 项中 560 项通过，2 项因 Windows 符号链接权限跳过，耗时 194.010 s。
+  - **硬件验收**：真实 IMU/GNSS 数据接入、航向时标与现场相机投影精度待实机核验。
 
 - [ ] **P4.3 AWR2944P 板端 1D Range FFT + 4RX 相干合成 + J9 `RPF1` 固件规格与 C 补丁草案**
   - **目标文件**：新增 `docs/plans/awr2944p_1d_fft_j9_rpf1_firmware_spec.md` 及参考补丁源码目录（若无法在本机完成 TI MCU+ SDK 交叉编译，必须在文档明确标注交叉编译环境依赖）
