@@ -1323,6 +1323,175 @@ class RadarAppTests(unittest.TestCase):
             self.assertFalse(result["overlaps"], result)
             browser.close()
 
+    def test_polar_dsp_matches_python_with_wrapped_and_missing_azimuths(self):
+        with sync_playwright() as playwright:
+            browser = self._new_browser(playwright)
+            page = browser.new_page()
+            page.goto((Path(__file__).resolve().parents[1] / 'radar_app.html').as_uri())
+            counts = [0, 512, 3247, 5120, 7743]
+            angles = [0, .1, .2, 40, 40.1, 359.8, 359.9]
+            grid = [[40 + (row * 13 + bin * 3) % 7 for bin in range(18)] for row in range(len(angles))]
+            grid[0][8] = 72
+            grid[0][0] = 1000
+            mask = [[(row + bin) % 8 != 1 for bin in range(18)] for row in range(len(angles))]
+            config = dict(guardRange=1, trainRange=2, guardAzimuth=0, trainAzimuth=2,
+                          minValidRefs=9, thresholdDb=9.5)
+            result = page.evaluate("""({counts, angles, grid, mask, config}) => {
+                if (typeof computePolarOsCfar !== 'function') return {missing: true};
+                const db = counts.map(count => q9CountsToRelativeDb(count, {
+                    qBits: 8, numVirtualAntennas: 2, offsetDb: -1.25}));
+                const results = [true, false].map(wrapAzimuth => {
+                    const cfar = computePolarOsCfar(grid, {...config, wrapAzimuth},
+                        {azimuthDeg:angles, maxAzimuthGapDeg:0.1, validMask:mask});
+                    return JSON.parse(JSON.stringify(cfar, (_, value) =>
+                        ArrayBuffer.isView(value) ? Array.from(value) : value));
+                });
+                return {db, dbPerCount:TI_Q9_DB_PER_COUNT, results,
+                    window:db.map(value => applyFixedDbWindow(value))};
+            }""", dict(counts=counts, angles=angles, grid=grid, mask=mask, config=config))
+            browser.close()
+        self.assertFalse(result.get('missing'), 'The page needs the P2.2 polar DSP functions')
+        import numpy as np
+        from polar_intensity_dsp import (TI_Q9_DB_PER_COUNT, OsCfarConfig, apply_fixed_db_window,
+                                         polar_os_cfar_2d, q9_counts_to_relative_db)
+
+        db = q9_counts_to_relative_db(counts, q_bits=8, num_virtual_antennas=2, offset_db=-1.25)
+        self.assertAlmostEqual(result['dbPerCount'], TI_Q9_DB_PER_COUNT)
+        self.assertTrue(np.allclose(result['db'], db, rtol=0, atol=1e-10), result['db'])
+        self.assertTrue(np.allclose(result['window'], apply_fixed_db_window(db), rtol=0, atol=1e-10), result['window'])
+        for wrap, js in zip((True, False), result['results'], strict=True):
+            py = polar_os_cfar_2d(grid, OsCfarConfig(guard_range=1, train_range=2, guard_azimuth=0,
+                                      train_azimuth=2, min_valid_refs=9, threshold_db=9.5, wrap_azimuth=wrap),
+                                  azimuth_deg=angles, max_azimuth_gap_deg=.1, valid_mask=mask)
+            for name, expected in [('noiseFloorDb', py.noise_floor_db), ('thresholdDbMap', py.threshold_db_map),
+                                   ('marginDb', py.margin_db), ('detections', py.detections), ('refCount', py.ref_count)]:
+                actual = np.asarray(js[name], dtype=float)
+                self.assertEqual(actual.shape, expected.shape, name)
+                self.assertTrue(np.allclose(actual, expected, rtol=0, atol=1e-10, equal_nan=True), name)
+
+    def test_fixed_db_ppi_and_cfar_preserve_live_samples_and_gaps(self):
+        with sync_playwright() as playwright:
+            browser = self._new_browser(playwright)
+            page = browser.new_page(viewport={'width': 1440, 'height': 900})
+            page.goto((Path(__file__).resolve().parents[1] / 'radar_app.html').as_uri())
+            result = page.evaluate("""() => {
+                const row = document.querySelector('.ppi-dsp-row');
+                if (!row) return {missing: true};
+                const control = id => document.getElementById(id);
+                const set = (id, value, event = 'change') => {
+                    control(id).value = value;
+                    control(id).dispatchEvent(new Event(event));
+                };
+                const hiddenInPoints = getComputedStyle(row).display === 'none';
+                set('ppiViewSelect', 'intensity');
+                set('ppiContrastMode', 'fixed_db');
+                set('ppiDisplayRangeSelect', '15');
+                set('ppiDisplayThresholdInput', 0, 'input');
+                set('blindZoneInput', 2);
+                const sample = (yaw, bin) => {
+                    const lut = getIntensityPpiPolarLut(canvas.width, canvas.height);
+                    const angle = yawToPpiBearing(yaw) * Math.PI / 180;
+                    const r = Math.min(canvas.width, canvas.height) * 0.46 * bin / 60;
+                    const x = Math.floor(canvas.width / 2 + r * Math.sin(angle)) - lut.boxX;
+                    const y = Math.floor(canvas.height / 2 - r * Math.cos(angle)) - lut.boxY;
+                    return Array.from(lut.layerCtx.getImageData(x, y, 1, 1).data);
+                };
+                const run = remotePeak => {
+                    const yaw = [...Array.from({length:21}, (_, i) => i * 2),
+                        ...Array.from({length:11}, (_, i) => 100 + i * 2)];
+                    const spokes = yaw.map((yaw_deg, i) => {
+                        const raw = Array(96).fill(3400);
+                        raw[4] = 64000;
+                        if (yaw_deg === 20) raw[24] = 4600;
+                        if (yaw_deg === 30) raw[34] = 5500;
+                        if (yaw_deg === 110) raw[24] = remotePeak;
+                        return {yaw_deg, seq:i + 1, range_profile:Object.freeze(raw), range_profile_bin_size_m:.25};
+                    });
+                    const raw = spokes[10].range_profile;
+                    renderRadarFrame({frame_num:remotePeak, points:[], range_profile:raw,
+                        range_profile_bin_size_m:.25, gimbal_scan:{enabled:true, mode:'qd4310',
+                            intensity_ppi:{generation:String(remotePeak), oldest_seq:1, latest_seq:spokes.length, spokes}}});
+                    return raw;
+                };
+                run(3400);
+                const weakBefore = sample(20, 24);
+                const raw = run(64000);
+                const weakAfter = sample(20, 24);
+                const initialStatus = control('intensityPpiStatus').textContent;
+                const toolbar = row.closest('.ppi-view-toolbar').getBoundingClientRect();
+                const controlsAboveCanvas = toolbar.bottom <= canvas.getBoundingClientRect().top;
+                const chart = rangeProfileCanvas.toDataURL();
+                const toggle = control('ppiCfarOverlayToggle');
+                const offByDefault = !toggle.checked;
+                toggle.click();
+                const overlayStatus = control('intensityPpiStatus').textContent;
+                const yellow = sample(20, 24), red = sample(30, 34);
+                const gap = sample(65, 24), blind = sample(20, 4);
+                set('ppiCfarThresholdDbInput', 24, 'input');
+                const filtered = sample(20, 24);
+                toggle.click();
+                set('ppiDbFloorInput', 60, 'input');
+                const floor = sample(20, 24);
+                set('ppiDbFloorInput', 35, 'input');
+                set('ppiDbSpanInput', 80);
+                const wider = sample(20, 24);
+                return {hiddenInPoints, visibleInIntensity:getComputedStyle(row).display === 'flex',
+                    offByDefault, controlsAboveCanvas, initialStatus, overlayStatus, weakBefore, weakAfter, yellow, red,
+                    gap, blind, filtered, floor, wider, unchanged: lastRangeProfile === raw &&
+                        intensityPpiState.spokes[10].range_profile === raw && raw[24] === 4600 &&
+                        rangeProfileCanvas.toDataURL() === chart};
+            }""")
+            browser.close()
+        self.assertFalse(result.get('missing'), 'The page needs the P2.2 controls')
+        for field in ('hiddenInPoints', 'visibleInIntensity', 'offByDefault', 'controlsAboveCanvas', 'unchanged'):
+            self.assertTrue(result[field], result)
+        self.assertIn('35–75', result['initialStatus'])
+        self.assertIn('非标定', result['initialStatus'])
+        self.assertIn('检出 3', result['overlayStatus'])
+        self.assertGreater(result['weakBefore'][3], 15, result)
+        self.assertEqual(result['weakBefore'], result['weakAfter'], result)
+        self.assertGreater(result['yellow'][0], result['yellow'][1], result)
+        self.assertGreater(result['yellow'][1], 150, result)
+        self.assertGreater(result['red'][0], 3 * result['red'][1], result)
+        self.assertEqual(result['gap'], [0, 0, 0, 0], result)
+        self.assertEqual(result['blind'], [0, 0, 0, 0], result)
+        self.assertEqual(result['filtered'], result['weakAfter'], result)
+        self.assertEqual(result['floor'][3], 0, result)
+        self.assertLess(result['wider'][3], result['weakAfter'][3], result)
+
+    def test_polar_dsp_controls_redraw_historical_overlay_without_replacing_profile(self):
+        with sync_playwright() as playwright:
+            browser = self._new_browser(playwright)
+            page = browser.new_page()
+            page.goto((Path(__file__).resolve().parents[1] / 'radar_app.html').as_uri())
+            page.select_option('#ppiViewSelect', 'intensity')
+            result = page.evaluate("""() => {
+                const toggle = document.getElementById('ppiCfarOverlayToggle');
+                if (!toggle) return {missing: true};
+                const encode = values => btoa(values.map(value => String.fromCharCode(value & 255, value >> 8)).join(''));
+                const baseline = Array(64).fill(3400);
+                const target = baseline.slice();
+                target[25] = 5500;
+                const background = encode(baseline), echo = encode(target);
+                const spokes = Array.from({length:21}, (_, i) => ({yaw_deg:i * 2,
+                    frame_num:100 + i, profile_u16le:i === 10 ? echo : background}));
+                const frame = {record_index:4, frame_num:110, tlv_types:[2], historical_intensity:{
+                    selected_profile_u16le:echo, selected_status:'registered', bin_size_m:.2, spokes}};
+                replayState.active = true;
+                replayState.displayedFrame = frame;
+                renderHistoricalIntensityPpi(frame);
+                const original = lastRangeProfile, chart = rangeProfileCanvas.toDataURL();
+                toggle.click();
+                const status = document.getElementById('intensityPpiStatus').textContent;
+                return {status, unchanged:original === lastRangeProfile && original[25] === 5500 &&
+                    rangeProfileCanvas.toDataURL() === chart && frame.historical_intensity.spokes[10].profile_u16le === echo};
+            }""")
+            browser.close()
+        self.assertFalse(result.get('missing'), 'Historical playback needs the P2.2 controls')
+        self.assertIn('历史 TLV2', result['status'])
+        self.assertIn('检出 1', result['status'])
+        self.assertTrue(result['unchanged'], result)
+
     def test_live_intensity_ppi_keeps_measured_spokes_and_clears_on_reset(self):
         page_url = (Path(__file__).resolve().parents[1] / "radar_app.html").as_uri()
         with sync_playwright() as playwright:
