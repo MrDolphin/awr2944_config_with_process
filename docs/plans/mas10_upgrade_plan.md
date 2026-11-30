@@ -70,10 +70,12 @@
   - 代码提交前，以 `.venv\Scripts\python.exe -B -m unittest discover -s test -p <测试文件> -v` 完成 105 项离线回归。`test_polar_target_tracker.py` 7 项（0.947 秒），`test_polar_intensity_dsp.py` 11 项（0.428 秒），`test_radar_app.py` 87 项（138.929 秒，含原有 84 项）。
   - 固定种子海杂波合成序列中，静止浮标和两个运动目标在第 3 帧起批，交叉和连续两帧遮挡期间保持 ID，消失后第 5 次漏检丢批。单帧孤立杂波未起确认航迹。网页夹具验证了 Python／JS 结果一致、旋转与缩放缓存复用、原始剖面完整、代际清空和回放倒退。水面实测验收待进行。
 
-- [ ] **P2.4 1 rpm 方向图实测分析工具**
-  - **目标文件**：新增 `tools/measure_beam_pattern.py`、新增 `test/test_measure_beam_pattern.py`
-  - **实施内容**：读取 1 rpm 旋转录制与参考距离格/范围，输出双程与单程 3 dB / 6 dB 波束宽度、主瓣角度偏差、第一旁瓣电平（SLL）以及供 P2.2 使用的归一化 `PSF(Δθ)` JSON（兼容实录抽查与合成夹具）。
-  - **验收命令**：`.venv\Scripts\python.exe -B -m unittest discover -s test -p test_measure_beam_pattern.py -v`。
+- [x] **P2.4 1 rpm 方向图实测分析工具**（`610e1eb`）
+  - `tools/measure_beam_pattern.py` 从已配准的原始 TLV2 读取固定角反的距离格峰值，支持局部扇区和按序号选取完整圈。报告保留 CFG 哈希、理论距离格宽、配准时基、RF 时延与校准标志，并由配准角度和时间估算转速。
+  - 双程宽度使用主瓣两侧首次下穿的观测交点。单程宽度按 TX 与 RX 方向图对称折算。未观测到双程 −12 dB 的双侧交点时，单程 6 dB 宽度留空。CLI 支持 `--bin INDEX` 或 `--bin-range FIRST LAST` 选择零基距离格，以 `--report-out` 和 `--psf-out` 分别保存报告和 P2.2 可直接读取的 PSF JSON。
+  - 合成高斯夹具的双程 3 dB、双程 6 dB 和单程 6 dB 宽度分别为 7.071°、10.000° 和 14.142°。`sinc⁴` 夹具的双程及折算单程首旁瓣分别为 −26.523 dB 和 −13.261 dB。164 帧合成 Q9 录制覆盖 48.9°，转速估算为 1.000 rpm，折算单程 3 dB 宽度为 9.999°。
+  - P2.2 直接读取合成录制导出的 161 点 PSF。25 次 Richardson–Lucy 迭代后，双目标谷深从 1.32 dB 增至 7.19 dB，单目标 3 dB 宽度从 6.9° 缩至 2.7°。现场角反方向图和 RF 时基标定待实测。
+  - 使用 `.venv\Scripts\python.exe -B -m unittest discover -s test -p <测试文件> -v` 完成离线验收。`test_measure_beam_pattern.py` 和 `test_polar_intensity_dsp.py` 各通过 11 项。
 
 ---
 
