@@ -31,3 +31,14 @@ camera_sessions/
 # 系统文件
 .DS_Store
 Thumbs.db
+
+# 实录原始采集包、录屏截图与可复现离线验证产物（不入库）
+docs/linux/
+记录/
+docs/validation/artifacts/
+docs/*.docx
+
+# 硬件结构生成的二进制模型/预览图与外设资料图（保留 .py/.json 源码）
+hardware/**/*.stl
+hardware/**/*.png
+information/
