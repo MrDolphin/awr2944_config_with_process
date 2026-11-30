@@ -81,10 +81,13 @@
 
 ## 4. Phase 3：77 GHz PTFE 柱面透镜参数化设计脚本（与软件并行）
 
-- [ ] **P3.1 77 GHz PTFE 双曲面柱面透镜与可调焦卡座生成器**
+- [x] **P3.1 77 GHz PTFE 双曲面柱面透镜与可调焦卡座生成器**（`303ea5f`）
   - **目标文件**：新增 `hardware/lens/generate_ptfe_lens.py`、`hardware/lens/geometry_report.json`、新增 `test/test_ptfe_lens_geometry.py`、更新 `.gitignore`（追加忽略 `hardware/**/*.step`）
   - **实施内容**：仿照 `hardware/radome/generate_radome.py` 实现方案 A（保持 90° 滚转、竖直压缩 `±30°→±8°`，`D=32 mm, f=26 mm`）与方案 B（0° 正装、水平压缩 `±30°→~3.2°`，`D=80 mm, f=60 mm, n=1.442`）双曲面平凸透镜与 ±5 mm 调焦滑槽卡座脚本；核验网格封闭性与现有雷达罩内径 `210 mm` 旋转零干涉。仓库仅追踪 `.py`、`.json` 与测试，不提交 `.stl`/`.step`/`.png`。
   - **验收命令**：`.venv\Scripts\python.exe -B -m unittest discover -s test -p test_ptfe_lens_geometry.py -v`。
+  - 离线验收通过 9 项。两方案各以全口径 801 条子午面光线验证，等光程误差与出射角偏差均小于 `1e-12`（分别以 mm 和 rad 计）。按余弦加权口径估计，A、B 的 3 dB 全宽为 8.296°、3.316°，解析捕获半角为 25.152°、26.252°。
+  - 4 个网格均封闭、体积为正，且适配 256 mm 打印包络。两个卡座各有 2 条 M3 贯通滑槽，有效行程至少 10 mm。按 `−5 / 0 / +5 mm` 顺序，A 的 360° 最小径向间隙为 `53.516 / 50.472 / 47.155 mm`，B 为 `16.486 / 12.114 / 7.682 mm`。B 的最大扫掠半径为 97.318 mm。
+  - 锁紧罩体源代码的内壁转锥高度为 153.6 mm，验算采用该内壁。157.7 mm 是洁净 RF 窗口标注上界及外壁转锥高度。A、B 的最高点分别为 114.0、130.0 mm。装配公差、装入口止退和加／去透镜方向图归 H2 现场核验。
 
 ---
 
