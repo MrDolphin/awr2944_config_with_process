@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 import struct
+from typing import Any
 import zlib
 
 
@@ -33,6 +34,34 @@ class ProfileSample:
     @property
     def bin_count(self) -> int:
         return len(self.bins_u16le) // 2
+
+
+def sample_to_radar_frame(
+    sample: ProfileSample, *, received_host_ns: int, host_time_s: float,
+    host_monotonic_s: float, bin_size_m: float | None = None,
+) -> dict[str, Any]:
+    """Adapt a decoded profile while retaining its original clock and angle metadata."""
+    return {
+        "frame_num": int(sample.sequence) & 0xFFFFFFFF,
+        "device_time_cpu_cycles": (int(sample.acquisition_ns) & 0xFFFFFFFF
+                                   if sample.time_source == TIME_DEVICE_MONOTONIC else None),
+        "rpf1_sequence": sample.sequence,
+        "rpf1_acquisition_ns": sample.acquisition_ns,
+        "rpf1_angle_source": sample.angle_source,
+        "rpf1_time_source": sample.time_source,
+        "rpf1_yaw_deg": None if sample.yaw_millideg is None else sample.yaw_millideg / 1000.0,
+        "rpf1_received_host_ns": received_host_ns,
+        "data_source": "tcp_rpf1",
+        "range_profile": list(struct.unpack(f"<{sample.bin_count}H", sample.bins_u16le)),
+        "points": [],
+        "detected_object_count": 0,
+        "tlv_types": [2],
+        "side_info_count": 0,
+        "has_side_info": False,
+        "host_time_s": host_time_s,
+        "host_monotonic_s": host_monotonic_s,
+        "range_profile_bin_size_m": bin_size_m,
+    }
 
 
 @dataclass(frozen=True)

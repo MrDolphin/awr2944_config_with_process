@@ -13,8 +13,14 @@ import math
 import re
 import subprocess
 import hashlib
+import socket
+from abc import ABC, abstractmethod
 from types import SimpleNamespace
 from pathlib import Path
+from profile_stream import (
+    HEADER as RPF1_HEADER, MAX_FEED_BYTES, RECORD as RPF1_RECORD,
+    ProfileDecoder, StreamFormatError, sample_to_radar_frame,
+)
 from radar_control import RadarConfigManager
 from radar_health import RadarHealthMonitor
 from radar_replay import CaptureAccessError, CaptureCatalog
@@ -80,6 +86,7 @@ pointcloud_recording = {
 runtime_state = {
     "cfg_port": "",
     "data_port": "",
+    "data_source": "serial_tlv",
     "active_config": {"name": None, "sha256": None, "content": None},
 }
 capture_root = Path(config_dir) / "captures" / "pointcloud_logs"
@@ -964,6 +971,8 @@ def _make_live_scan_assembler(config):
         max_query_duration_s=float(config["registration_max_query_duration_s"]),
         max_span_deg=float(config["registration_max_span_deg"]),
         stale_after_s=float(config["registration_stale_after_s"]),
+        # Allow 800 profiles/s across a 100 ms encoder gap, plus a complete TCP batch.
+        max_pending_frames=128 if runtime_state.get("data_source") == "tcp_rpf1" else 16,
         experimental_frame_period_ms=period,
         clock_mode=clock_mode,
         rf_latency_s=float(config.get("registration_rf_latency_s", 0.0)),
@@ -1057,6 +1066,7 @@ def get_runtime_health():
     status = radar_health.snapshot(recording=get_recording_status())
     status.update({
         "cfg_port": runtime_state["cfg_port"],
+        "data_source": runtime_state.get("data_source", "serial_tlv"),
         "active_config": {
             "name": runtime_state["active_config"].get("name"),
             "sha256": runtime_state["active_config"].get("sha256"),
@@ -1372,134 +1382,278 @@ def parse_radar_packet(raw_packet: bytes) -> dict:
     }
 
 
-def radar_serial_thread(data_port_name, baud_rate, log_file="", stop_event=None):
-    """Parse the radar data UART until the optional shutdown event is set.
-
-    ``stop_event`` is optional for compatibility with existing launch scripts;
-    it also gives deployment supervision and no-hardware tests a clean exit.
-    """
+def _publish_radar_frame(frame, raw_packet=None):
+    """Send a decoded frame through the live view and both recording paths."""
     global latest_radar_frame
-    buffer = bytearray()
-    stats = {"count": 0, "last": time.time(), "last_tlv": time.time()}
-    MAX_PACKET_LEN = 1024 * 1024
+    profile = frame["range_profile"]
+    if profile and frame.get("range_profile_bin_size_m") is None:
+        # The existing bounded cache keys on CFG content and the number of FFT bins.
+        frame["range_profile_bin_size_m"] = range_profile_bin_size_m(
+            runtime_state["active_config"].get("content"), len(profile)
+        )
+    else:
+        frame.setdefault("range_profile_bin_size_m", None)
+    latest_radar_frame = frame
+    radar_health.mark_frame(frame["frame_num"])
+    add_live_radar_frame(frame)
+    record_pointcloud_frame(frame, raw_packet)
+    recording_frame = dict(frame)
+    host_monotonic_s = frame["host_monotonic_s"]
+    recording_frame["camera_sync"] = camera_sync_metadata(host_monotonic_s)
+    recording_frame["sensor_pose"] = sensor_pose_metadata(host_monotonic_s)
+    record_radar_camera_frame(recording_frame)
 
-    try:
-        ser = serial.Serial(data_port_name, baud_rate, timeout=1)
-        ser.reset_input_buffer()
-        radar_health.mark_serial_open(data_port_name)
-        logger.info(f"✅ [Engine 3.27+] 解析引擎就绪: {data_port_name}")
-    except Exception as e:
-        radar_health.mark_error(e, disconnected=True)
-        logger.error(f"❌ 无法开启数据口: {e}"); return
 
-    while stop_event is None or not stop_event.is_set():
+class RadarDataSource(ABC):
+    """A radar frame producer owned by a single service thread."""
+
+    data_source: str
+
+    @abstractmethod
+    def run(self, stop_event: threading.Event | None = None) -> None:
+        """Read and publish frames until stopped."""
+
+
+class SerialTlvSource(RadarDataSource):
+    data_source = "serial_tlv"
+
+    def __init__(self, data_port_name, baud_rate, log_file=""):
+        self.data_port_name = data_port_name
+        self.baud_rate = baud_rate
+        self.log_file = log_file
+
+    def run(self, stop_event=None):
+        runtime_state["data_source"] = self.data_source
+        data_port_name, baud_rate = self.data_port_name, self.baud_rate
+        buffer = bytearray()
+        stats = {"count": 0, "last": time.time(), "last_tlv": time.time()}
+        MAX_PACKET_LEN = 1024 * 1024
+
         try:
-            if ser.in_waiting > 0:
-                chunk = ser.read(ser.in_waiting)
-                buffer.extend(chunk)
-                radar_health.mark_bytes(len(chunk))
-                stats["count"] += len(chunk)
-                
-                if time.time() - stats["last"] > 5:
-                    logger.info(f"💓 [LIVE] T:{stats['count']} bytes | Buffer:{len(buffer)}")
-                    stats["last"] = time.time()
-
-            # 【无情刮痧机器】：只要手里还有牌，就疯狂把它解包出去直到耗干！
-            progress_made = False
-            while len(buffer) >= RADAR_PACKET_HEADER.size:
-                m_idx = buffer.find(MAGIC_WORD)
-                if m_idx == -1:
-                    if len(buffer) > 65536: buffer = buffer[-4096:]
-                    break # 连魔数都没有，跳出等喂饭
-                if m_idx > 0: buffer = buffer[m_idx:]
-                if len(buffer) < RADAR_PACKET_HEADER.size: break
-
-                _, _, p_len, _, frame_num, *_ = RADAR_PACKET_HEADER.unpack_from(buffer)
-                if not RADAR_PACKET_HEADER.size <= p_len <= MAX_PACKET_LEN:
-                    radar_health.mark_malformed_packet(
-                        f"frame {frame_num}: invalid radar packet length {p_len} bytes at packet byte 12, "
-                        f"expected {RADAR_PACKET_HEADER.size} to {MAX_PACKET_LEN} bytes"
-                    )
-                    buffer = buffer[len(MAGIC_WORD):]
-                    continue
-
-                if len(buffer) < p_len: break # 这一帧还没吐完，保留现场，去等喂饭
-                
-                raw_packet = bytes(buffer[:p_len])
-                try:
-                    frame = parse_radar_packet(raw_packet)
-                except ValueError as exc:
-                    radar_health.mark_malformed_packet(exc)
-                    # A damaged packet can include the next frame's header inside its declared length.
-                    buffer = buffer[len(MAGIC_WORD):]
-                    continue
-                buffer = buffer[p_len:]
-                progress_made = True
-                range_profile = frame["range_profile"]
-                frame.update({
-                    "host_time_s": time.time(),
-                    "host_monotonic_s": time.monotonic(),
-                    "range_profile_bin_size_m": range_profile_bin_size_m(
-                        runtime_state["active_config"].get("content"), len(range_profile)
-                    ) if range_profile else None,
-                })
-                latest_radar_frame = frame
-                radar_health.mark_frame(frame["frame_num"])
-                add_live_radar_frame(frame)
-                record_pointcloud_frame(frame, raw_packet)
-                recording_frame = dict(frame)
-                recording_frame["camera_sync"] = camera_sync_metadata(
-                    recording_frame.get("host_monotonic_s", time.monotonic())
-                )
-                recording_frame["sensor_pose"] = sensor_pose_metadata(
-                    recording_frame.get("host_monotonic_s", time.monotonic())
-                )
-                record_radar_camera_frame(recording_frame)
-                if time.time() - stats["last_tlv"] > 5:
-                    logger.info(
-                        f"📦 [TLV] frame={frame['frame_num']} types={frame['tlv_types']} "
-                        f"points={len(frame['points'])} sideInfo={frame['side_info_count']}"
-                    )
-                    stats["last_tlv"] = time.time()
-                
-            # 【CPU 退烧药】：如果这一圈下来根本没东西吃，也没有任何成功开包的帧，必须休眠释放 CPU！
-            if not progress_made and ser.in_waiting == 0:
-                time.sleep(0.005)
-                
+            ser = serial.Serial(data_port_name, baud_rate, timeout=1)
+            ser.reset_input_buffer()
+            radar_health.mark_serial_open(data_port_name)
+            logger.info(f"✅ [Engine 3.27+] 解析引擎就绪: {data_port_name}")
         except Exception as e:
-            err_msg = str(e)
-            radar_health.mark_error(e, disconnected=("Input/output error" in err_msg or "Errno 5" in err_msg))
-            if "Input/output error" in err_msg or "Errno 5" in err_msg:
-                # 物理拔插或设备离线导致的端口句柄失效，不再无限刷屏报错，静默等待重连或重启
-                time.sleep(2)
-                try:
-                    ser.close()
-                except Exception:
-                    pass
-                while stop_event is None or not stop_event.is_set():
-                    try:
-                        ser = serial.Serial(data_port_name, baud_rate, timeout=1)
-                        ser.reset_input_buffer()
-                        radar_health.mark_serial_open(data_port_name)
-                        logger.info(f"Radar data port reconnected: {data_port_name}")
-                        break
-                    except Exception as reconnect_error:
-                        radar_health.mark_error(reconnect_error, disconnected=True)
-                        time.sleep(2)
-            else:
-                logger.error(f"⚠️ 核心引擎跑飞: {e}，正在尝试自愈...")
-                time.sleep(1)
-            
-            # 自愈：清空缓冲区并尝试重新获取端口掌控
-            buffer = bytearray()
-            try: ser.reset_input_buffer() 
-            except: pass
+            radar_health.mark_error(e, disconnected=True)
+            logger.error(f"❌ 无法开启数据口: {e}"); return
 
-    try:
-        ser.close()
-    except Exception:
-        pass
-    radar_health.mark_serial_closed()
+        while stop_event is None or not stop_event.is_set():
+            try:
+                if ser.in_waiting > 0:
+                    chunk = ser.read(ser.in_waiting)
+                    buffer.extend(chunk)
+                    radar_health.mark_bytes(len(chunk))
+                    stats["count"] += len(chunk)
+
+                    if time.time() - stats["last"] > 5:
+                        logger.info(f"💓 [LIVE] T:{stats['count']} bytes | Buffer:{len(buffer)}")
+                        stats["last"] = time.time()
+
+                # 【无情刮痧机器】：只要手里还有牌，就疯狂把它解包出去直到耗干！
+                progress_made = False
+                while len(buffer) >= RADAR_PACKET_HEADER.size:
+                    m_idx = buffer.find(MAGIC_WORD)
+                    if m_idx == -1:
+                        if len(buffer) > 65536: buffer = buffer[-4096:]
+                        break # 连魔数都没有，跳出等喂饭
+                    if m_idx > 0: buffer = buffer[m_idx:]
+                    if len(buffer) < RADAR_PACKET_HEADER.size: break
+
+                    _, _, p_len, _, frame_num, *_ = RADAR_PACKET_HEADER.unpack_from(buffer)
+                    if not RADAR_PACKET_HEADER.size <= p_len <= MAX_PACKET_LEN:
+                        radar_health.mark_malformed_packet(
+                            f"frame {frame_num}: invalid radar packet length {p_len} bytes at packet byte 12, "
+                            f"expected {RADAR_PACKET_HEADER.size} to {MAX_PACKET_LEN} bytes"
+                        )
+                        buffer = buffer[len(MAGIC_WORD):]
+                        continue
+
+                    if len(buffer) < p_len: break # 这一帧还没吐完，保留现场，去等喂饭
+
+                    raw_packet = bytes(buffer[:p_len])
+                    try:
+                        frame = parse_radar_packet(raw_packet)
+                    except ValueError as exc:
+                        radar_health.mark_malformed_packet(exc)
+                        # A damaged packet can include the next frame's header inside its declared length.
+                        buffer = buffer[len(MAGIC_WORD):]
+                        continue
+                    buffer = buffer[p_len:]
+                    progress_made = True
+                    frame.update({
+                        "host_time_s": time.time(),
+                        "host_monotonic_s": time.monotonic(),
+                    })
+                    _publish_radar_frame(frame, raw_packet)
+                    if time.time() - stats["last_tlv"] > 5:
+                        logger.info(
+                            f"📦 [TLV] frame={frame['frame_num']} types={frame['tlv_types']} "
+                            f"points={len(frame['points'])} sideInfo={frame['side_info_count']}"
+                        )
+                        stats["last_tlv"] = time.time()
+
+                # 【CPU 退烧药】：如果这一圈下来根本没东西吃，也没有任何成功开包的帧，必须休眠释放 CPU！
+                if not progress_made and ser.in_waiting == 0:
+                    time.sleep(0.005)
+
+            except Exception as e:
+                err_msg = str(e)
+                radar_health.mark_error(e, disconnected=("Input/output error" in err_msg or "Errno 5" in err_msg))
+                if "Input/output error" in err_msg or "Errno 5" in err_msg:
+                    # 物理拔插或设备离线导致的端口句柄失效，不再无限刷屏报错，静默等待重连或重启
+                    time.sleep(2)
+                    try:
+                        ser.close()
+                    except Exception:
+                        pass
+                    while stop_event is None or not stop_event.is_set():
+                        try:
+                            ser = serial.Serial(data_port_name, baud_rate, timeout=1)
+                            ser.reset_input_buffer()
+                            radar_health.mark_serial_open(data_port_name)
+                            logger.info(f"Radar data port reconnected: {data_port_name}")
+                            break
+                        except Exception as reconnect_error:
+                            radar_health.mark_error(reconnect_error, disconnected=True)
+                            time.sleep(2)
+                else:
+                    logger.error(f"⚠️ 核心引擎跑飞: {e}，正在尝试自愈...")
+                    time.sleep(1)
+
+                # 自愈：清空缓冲区并尝试重新获取端口掌控
+                buffer = bytearray()
+                try: ser.reset_input_buffer()
+                except: pass
+
+        try:
+            ser.close()
+        except Exception:
+            pass
+        radar_health.mark_serial_closed()
+
+
+def radar_serial_thread(data_port_name, baud_rate, log_file="", stop_event=None):
+    """Compatibility entry point for the original radar data UART worker."""
+    SerialTlvSource(data_port_name, baud_rate, log_file).run(stop_event)
+
+
+class TcpRpf1Source(RadarDataSource):
+    """Read bounded RPF1 batches from one TCP peer at a time."""
+
+    data_source = "tcp_rpf1"
+
+    def __init__(self, host, port, *, mode="listen", read_bytes=65536,
+                 io_timeout_s=0.05, reconnect_delay_s=0.1):
+        if mode not in ("listen", "connect"):
+            raise ValueError("RPF1 mode must be listen or connect")
+        if not isinstance(host, str) or not host.strip():
+            raise ValueError("RPF1 host must be nonempty")
+        minimum_port = 1 if mode == "connect" else 0
+        if type(port) is not int or not minimum_port <= port <= 65535:
+            raise ValueError(f"RPF1 {mode} port must be in {minimum_port}..65535")
+        if type(read_bytes) is not int or not 1 <= read_bytes <= MAX_FEED_BYTES:
+            raise ValueError(f"RPF1 read_bytes must be in 1..{MAX_FEED_BYTES}")
+        if not math.isfinite(io_timeout_s) or io_timeout_s <= 0:
+            raise ValueError("RPF1 I/O timeout must be positive and finite")
+        if not math.isfinite(reconnect_delay_s) or reconnect_delay_s < 0:
+            raise ValueError("RPF1 reconnect delay must be nonnegative and finite")
+        self.host = host.strip()
+        self.port = port
+        self.mode = mode
+        self.read_bytes = read_bytes
+        self.io_timeout_s = io_timeout_s
+        self.reconnect_delay_s = reconnect_delay_s
+        self.ready_event = threading.Event()
+        self.bound_address = None
+
+    def run(self, stop_event=None):
+        runtime_state["data_source"] = self.data_source
+        stop = stop_event if stop_event is not None else threading.Event()
+        if self.mode == "listen":
+            try:
+                self._listen(stop)
+            except OSError as exc:
+                radar_health.mark_error(exc, disconnected=True)
+                logger.error("RPF1 listener failed on %s:%s: %s", self.host, self.port, exc)
+            return
+
+        while not stop.is_set():
+            try:
+                connection = socket.create_connection((self.host, self.port), timeout=self.io_timeout_s)
+            except OSError as exc:
+                radar_health.mark_error(exc, disconnected=True)
+            else:
+                self._read_connection(connection, stop)
+            stop.wait(self.reconnect_delay_s)
+
+    def _listen(self, stop):
+        self.ready_event.clear()
+        self.bound_address = None
+        if stop.is_set():
+            return
+        family = socket.AF_INET6 if ":" in self.host else socket.AF_INET
+        with socket.create_server((self.host, self.port), family=family) as listener:
+            listener.settimeout(self.io_timeout_s)
+            self.bound_address = listener.getsockname()
+            self.ready_event.set()
+            logger.info("RPF1 listening on %s", self.bound_address)
+            while not stop.is_set():
+                try:
+                    connection, _ = listener.accept()
+                except TimeoutError:
+                    continue
+                self._read_connection(connection, stop)
+
+    def _read_connection(self, connection, stop):
+        with connection:
+            if stop.is_set():
+                return
+            decoder = ProfileDecoder()
+            try:
+                connection.settimeout(self.io_timeout_s)
+                connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                radar_health.mark_tcp_open()
+                while not stop.is_set():
+                    try:
+                        chunk = connection.recv(self.read_bytes)
+                    except TimeoutError:
+                        continue
+                    if not chunk:
+                        if decoder.buffered_bytes:
+                            radar_health.mark_malformed_packet("truncated RPF1 stream at EOF")
+                        return
+
+                    received_host_ns = time.monotonic_ns()
+                    host_time_s = time.time()
+                    try:
+                        batches = decoder.feed(chunk, received_host_ns=received_host_ns)
+                    except StreamFormatError as exc:
+                        # TCP can deliver a valid batch and a corrupt successor in one read.
+                        self._publish_batches(exc.accepted_batches, host_time_s)
+                        radar_health.mark_malformed_packet(exc)
+                        return
+                    self._publish_batches(batches, host_time_s)
+            except OSError as exc:
+                radar_health.mark_error(exc, disconnected=True)
+            finally:
+                radar_health.mark_data_closed()
+
+    @staticmethod
+    def _publish_batches(batches, host_time_s):
+        for batch in batches:
+            radar_health.mark_bytes(RPF1_HEADER.size + sum(
+                RPF1_RECORD.size + len(sample.bins_u16le) for sample in batch.samples
+            ))
+            for sample in batch.samples:
+                # RPF1 angle is source metadata. The assembler gets angle brackets
+                # separately from add_live_motor_sample, using the local receive clock.
+                frame = sample_to_radar_frame(
+                    sample, received_host_ns=batch.received_host_ns, host_time_s=host_time_s,
+                    host_monotonic_s=batch.received_host_ns / 1_000_000_000,
+                )
+                _publish_radar_frame(frame, raw_packet=None)
+
 
 # WebSocket 广播与指令处理逻辑
 async def handle_client(websocket):
@@ -1782,10 +1936,15 @@ def run_motor_only_server(args):
     run_websocket_server(args.ws_port)
 
 
-if __name__ == "__main__":
+def build_arg_parser():
     parser = argparse.ArgumentParser(description="雷达【远程交互版服务器】")
     parser.add_argument('--cfg_port', type=str, default='')
     parser.add_argument('--data_port', type=str, default='')
+    parser.add_argument('--data-source', choices=('serial', 'tcp-rpf1'), default='serial',
+                        help='radar data transport (default: serial TLV)')
+    parser.add_argument('--rpf1-host', default='127.0.0.1', help='RPF1 bind or destination host')
+    parser.add_argument('--rpf1-port', type=int, default=9100)
+    parser.add_argument('--rpf1-mode', choices=('listen', 'connect'), default='listen')
     parser.add_argument('--baud', type=int, default=3125000)
     parser.add_argument('--cfg_file', type=str, default='')
     parser.add_argument('--ws_port', type=int, default=8765)
@@ -1805,7 +1964,122 @@ if __name__ == "__main__":
                         help='browser-reachable base URL, for example http://192.168.33.30:8081')
     parser.add_argument('--camera-calibration', type=str, default='',
                         help='validated radar-camera calibration JSON; projection remains disabled when omitted')
+    return parser
+
+
+def create_radar_data_source(args):
+    """Build the selected source without opening a serial port or socket."""
+    if args.data_source == "serial":
+        return SerialTlvSource(args.data_port, args.baud, args.log_file)
+    if args.data_source == "tcp-rpf1":
+        return TcpRpf1Source(args.rpf1_host, args.rpf1_port, mode=args.rpf1_mode)
+    raise ValueError(f"unknown radar data source: {args.data_source}")
+
+
+def _prepare_serial_radar_ports(args):
+    validate_radar_ports_not_motor(args)
+
+    # 自动探测逻辑集成
+    logger.info("⏳ 正在自动识别雷达串口映射...")
+    d_cfg, d_data = auto_detect_ports(args.qd4310_port)
+
+    sys_ports = list_radar_acm_ports(args.qd4310_port)
+
+    # 智能选择：如果写死的参数不存在，依次降级：
+    # 1. 尝试使用全自动探测出的可用端口 (d_cfg / d_data)
+    # 2. 如果雷达挂起装死导致探测不到，强制从当前系统中实际插着的 ACM 列表里按顺序认领！
+    if args.cfg_port and os.path.exists(args.cfg_port): real_cfg_port = args.cfg_port
+    elif d_cfg: real_cfg_port = d_cfg
+    else: real_cfg_port = sys_ports[0] if sys_ports else ('' if args.qd4310_port else '/dev/ttyACM0')
+
+    if args.data_port and os.path.exists(args.data_port): real_data_port = args.data_port
+    elif d_data: real_data_port = d_data
+    else:
+        rem_ports = [p for p in sys_ports if p != real_cfg_port]
+        real_data_port = rem_ports[0] if rem_ports else ('' if args.qd4310_port else '/dev/ttyACM1')
+
+    logger.info(f"📍 最终映射确定: Config={real_cfg_port}, Data={real_data_port}")
+    # WebSocket 配置下发必须使用自动探测后的真实端口，而不是空的启动参数。
+    args.cfg_port = real_cfg_port
+    args.data_port = real_data_port
+    runtime_state["cfg_port"] = real_cfg_port
+    runtime_state["data_port"] = real_data_port
+
+    # 等待端口上线且未被占用的自愈容错逻辑
+    logger.info(f"⏳ 等待雷达串口连接与就绪 ({real_cfg_port}, {real_data_port})...")
+    wait_tic = 0
+    while True:
+        if os.path.exists(real_cfg_port) and os.path.exists(real_data_port):
+            s1 = None
+            s2 = None
+            try:
+                # 试开一下，确保没有被残留的孤儿进程独占（Errno 16）
+                s1 = serial.Serial(real_cfg_port, 115200, timeout=0)
+                s2 = serial.Serial(real_data_port, args.baud, timeout=0)
+                logger.info("✅ 雷达串口已上线并处于空闲状态！")
+                break
+            except serial.SerialException as e:
+                err_msg = str(e)
+                if wait_tic == 0:
+                    if "Device or resource busy" in err_msg:
+                        logger.warning(f"⚠️ 端口被占用 ({err_msg.split(':')[-1].strip()})，持续释放资源并等待控制权...")
+                    elif "Permission denied" in err_msg:
+                        logger.warning(f"⚠️ 端口权限不足，等待 udev 规则赋予权限...")
+            finally:
+                if s1:
+                    try: s1.close()
+                    except: pass
+                if s2:
+                    try: s2.close()
+                    except: pass
+        wait_tic += 1
+        time.sleep(1.0)
+
+
+def run_radar_data_server(args, *, source: RadarDataSource | None = None):
+    """Prepare the selected data transport and own its reader thread."""
+    if args.data_source == "serial":
+        _prepare_serial_radar_ports(args)
+    if source is None:
+        source = create_radar_data_source(args)
+    if args.data_source == "tcp-rpf1":
+        # An explicitly configured CLI port remains available for manual CFG commands.
+        args.data_port = ""
+        if args.cfg_port:
+            validate_radar_ports_not_motor(args)
+        runtime_state.update(cfg_port=args.cfg_port, data_port="")
+    runtime_state["data_source"] = source.data_source
+
+    # Leave CFG changes to the operator through the web client.
+    if args.cfg_file:
+        logger.warning(f"🚧 启动参数屏蔽: 虽收到 {args.cfg_file}，但为保护雷达硬件状态，已禁止后台自动下发。请在网页端手动下发。")
+
+    stop = threading.Event()
+    thread = threading.Thread(target=source.run, args=(stop,), daemon=True)
+    thread.start()
+    try:
+        if args.enable_camera:
+            start_camera_services(
+                args.camera_config,
+                args.camera_http_host,
+                args.camera_http_port,
+                args.camera_public_base_url,
+            )
+        run_websocket_server(args.ws_port)
+    finally:
+        stop.set()
+        thread.join(timeout=2)
+
+
+if __name__ == "__main__":
+    parser = build_arg_parser()
     ARGS = parser.parse_args()
+    tcp_source = None
+    if ARGS.data_source == "tcp-rpf1" and not ARGS.motor_only:
+        try:
+            tcp_source = create_radar_data_source(ARGS)
+        except ValueError as exc:
+            parser.error(str(exc))
     gimbal_scan["config"]["servo_port"] = ARGS.gimbal_port
     gimbal_scan["config"]["qd4310_port"] = ARGS.qd4310_port
     if ARGS.camera_calibration:
@@ -1850,81 +2124,6 @@ if __name__ == "__main__":
         sys.exit(0)
 
     try:
-        validate_radar_ports_not_motor(ARGS)
+        run_radar_data_server(ARGS, source=tcp_source)
     except ValueError as exc:
         parser.error(str(exc))
-        
-    # 自动探测逻辑集成
-    logger.info("⏳ 正在自动识别雷达串口映射...")
-    d_cfg, d_data = auto_detect_ports(ARGS.qd4310_port)
-    
-    sys_ports = list_radar_acm_ports(ARGS.qd4310_port)
-    
-    # 智能选择：如果写死的参数不存在，依次降级：
-    # 1. 尝试使用全自动探测出的可用端口 (d_cfg / d_data)
-    # 2. 如果雷达挂起装死导致探测不到，强制从当前系统中实际插着的 ACM 列表里按顺序认领！
-    if ARGS.cfg_port and os.path.exists(ARGS.cfg_port): real_cfg_port = ARGS.cfg_port
-    elif d_cfg: real_cfg_port = d_cfg
-    else: real_cfg_port = sys_ports[0] if sys_ports else ('' if ARGS.qd4310_port else '/dev/ttyACM0')
-        
-    if ARGS.data_port and os.path.exists(ARGS.data_port): real_data_port = ARGS.data_port
-    elif d_data: real_data_port = d_data
-    else:
-        rem_ports = [p for p in sys_ports if p != real_cfg_port]
-        real_data_port = rem_ports[0] if rem_ports else ('' if ARGS.qd4310_port else '/dev/ttyACM1')
-    
-    logger.info(f"📍 最终映射确定: Config={real_cfg_port}, Data={real_data_port}")
-    # WebSocket 配置下发必须使用自动探测后的真实端口，而不是空的启动参数。
-    ARGS.cfg_port = real_cfg_port
-    ARGS.data_port = real_data_port
-    runtime_state["cfg_port"] = real_cfg_port
-    runtime_state["data_port"] = real_data_port
-
-    # 等待端口上线且未被占用的自愈容错逻辑
-    logger.info(f"⏳ 等待雷达串口连接与就绪 ({real_cfg_port}, {real_data_port})...")
-    wait_tic = 0
-    while True:
-        if os.path.exists(real_cfg_port) and os.path.exists(real_data_port):
-            s1 = None
-            s2 = None
-            try:
-                # 试开一下，确保没有被残留的孤儿进程独占（Errno 16）
-                s1 = serial.Serial(real_cfg_port, 115200, timeout=0)
-                s2 = serial.Serial(real_data_port, ARGS.baud, timeout=0)
-                logger.info("✅ 雷达串口已上线并处于空闲状态！")
-                break
-            except serial.SerialException as e:
-                err_msg = str(e)
-                if wait_tic == 0:
-                    if "Device or resource busy" in err_msg:
-                        logger.warning(f"⚠️ 端口被占用 ({err_msg.split(':')[-1].strip()})，持续释放资源并等待控制权...")
-                    elif "Permission denied" in err_msg:
-                        logger.warning(f"⚠️ 端口权限不足，等待 udev 规则赋予权限...")
-            finally:
-                if s1: 
-                    try: s1.close()
-                    except: pass
-                if s2: 
-                    try: s2.close()
-                    except: pass
-        wait_tic += 1
-        time.sleep(1.0)
-    # [强烈修改！] 彻底剥离启动时自动下发配置的逻辑。
-    # 为了保护雷达上电后唯一的 channelCfg 设置机会，
-    # 强制让所有模式切换权交由网页前端手动掌控。
-    if ARGS.cfg_file:
-        logger.warning(f"🚧 启动参数屏蔽: 虽收到 {ARGS.cfg_file}，但为保护雷达硬件状态，已禁止后台自动下发。请在网页端手动下发。")
-
-            
-    t = threading.Thread(target=radar_serial_thread, args=(real_data_port, ARGS.baud, ARGS.log_file), daemon=True)
-    t.start()
-
-    if ARGS.enable_camera:
-        start_camera_services(
-            ARGS.camera_config,
-            ARGS.camera_http_host,
-            ARGS.camera_http_port,
-            ARGS.camera_public_base_url,
-        )
-
-    run_websocket_server(ARGS.ws_port)
