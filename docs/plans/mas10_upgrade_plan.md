@@ -15,12 +15,12 @@
 
 ## 2. Phase 1：200 Hz / 404 线可靠性补丁与波形护栏（纯软件，优先执行）
 
-- [ ] **P1.0 修复 Windows Python 3.12 WMI 测试阻塞**
+- [x] **P1.0 修复 Windows Python 3.12 WMI 测试阻塞**（`ddee649`）
   - **目标文件**：`tools/benchmark_profile_stream.py`（第 185 行）、`test/test_profile_stream.py`
   - **实施内容**：将 `run_benchmark()` 中对 `platform.platform()` / `platform.processor()` 的直接调用替换为非 WMI 安全辅助函数 `_machine_metadata()`（Windows 下使用 `sys.platform`、`sys.getwindowsversion()` 与 `os.environ.get("PROCESSOR_IDENTIFIER") or os.environ.get("PROCESSOR_ARCHITECTURE", "")` 组装平台与处理器描述，非 Windows 保留 `platform.platform()` / `platform.processor()`），保持返回结构 `machine` 字段键不变。在 `test/test_profile_stream.py` 增补回归单测，验证 Windows 路径不触发 `platform._wmi_query` / `platform.platform` 且 `LoopbackPressureTests` 稳定快速通过。
   - **验收命令**：`.venv\Scripts\python.exe -B -m unittest discover -s test -p test_profile_stream.py -v`
 
-- [ ] **P1.1 提升极坐标剖面缓冲上限（512 → 1024 方位线）**
+- [x] **P1.1 提升极坐标剖面缓冲上限（512 → 1024 方位线）**（`4915b61`）
   - **目标文件**：`live_scan.py`（第 37、39 行）、`radar_replay.py`（第 21 行）、`radar_app.html`（第 3724–3725、4732 行）、`test/test_live_scan.py`、`test/test_radar_replay.py`、`test/test_radar_app.py`
   - **实施内容**：将 `LiveScanAssembler` 默认 `max_map_frames` 与 `max_profile_spokes` 由 `512` 提升至 `1024`（保留正整数校验与有界淘汰机制）；将 `radar_replay.py` 的 `HISTORICAL_WINDOW_RECORDS` 由 `512` 提升至 `1024`；同步更新 `radar_app.html` 前端 `intensityPpiState.spokes` 上限至 `1024` 及历史提示文案“最多绘制 1024 条索引记录”。核查并更新相关测试，新增覆盖 600–1024 方位线完整保留、超出 1024 正常淘汰及容量截断诊断的用例（显式传入自定义小容量的原有测试保持不变）。
   - **验收命令**：
