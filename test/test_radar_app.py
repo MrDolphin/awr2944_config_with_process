@@ -5,6 +5,7 @@ import unittest
 import zlib
 from pathlib import Path
 
+from cfg_physics import analyze_cfg_physics
 from tools.fusion.calibration_session import load_session
 
 
@@ -246,6 +247,162 @@ class RadarAppMarkupTests(unittest.TestCase):
 class RadarAppTests(unittest.TestCase):
     def _new_browser(self, playwright):
         return playwright.chromium.launch(headless=True, executable_path=str(CHROME_EXECUTABLE))
+
+    def _open_mock_config_page(self, browser, cfg):
+        page = browser.new_page()
+        page.add_init_script("""
+            window.configMessages = [];
+            window.configConfirms = [];
+            window.confirm = message => { configConfirms.push(message); return true; };
+            window.WebSocket = class {
+                static OPEN = 1;
+                constructor() {
+                    this.readyState = WebSocket.OPEN;
+                    window.mockRadarSocket = this;
+                    setTimeout(() => this.onopen(), 0);
+                }
+                send(message) { configMessages.push(JSON.parse(message)); }
+            };
+            window.sendConfigResponse = response =>
+                mockRadarSocket.onmessage({data: JSON.stringify(response)});
+        """)
+        page.goto((Path(__file__).resolve().parents[1] / "radar_app.html").as_uri())
+        page.locator("#connectBtn").click()
+        page.locator("#statusIndicator.connected").wait_for()
+        page.evaluate("""content => {
+            sendConfigResponse({type: 'config_list', files: ['first.cfg', 'next.cfg']});
+            document.getElementById('configSelect').value = 'first.cfg';
+            sendConfigResponse({type: 'config_content', filename: 'first.cfg', content});
+        }""", cfg)
+        return page
+
+    def test_cfg_form_updates_adc_sample_count_tx_chirps_and_physics(self):
+        cfg = (Path(__file__).resolve().parents[1] / "Config" / "profile-2944.cfg").read_text(encoding="utf-8")
+        with sync_playwright() as playwright:
+            browser = self._new_browser(playwright)
+            page = self._open_mock_config_page(browser, cfg)
+            summary = page.locator("#cfgPhysicsSummary")
+            self.assertIn("3072.00 MHz", summary.inner_text(timeout=2000))
+            self.assertIn("128 格", summary.inner_text())
+            page.locator("#f_samples").fill("128")
+            self.assertIn("1536.00 MHz", summary.inner_text())
+            self.assertIn("64 格", summary.inner_text())
+            editor = page.locator("#configEditor")
+
+            def command(name):
+                return [line.split()[1:] for line in editor.input_value().splitlines()
+                        if line.startswith(f"{name} ")]
+
+            self.assertEqual(command("profileCfg")[0][9], "128")
+            self.assertEqual(command("frameCfg")[0][4], "128")
+            for count, mask, tx_bits in (("3", "7", ["1", "2", "4"]), ("1", "1", ["1"])):
+                with self.subTest(tx_count=count):
+                    page.locator("#f_tx").select_option(count)
+                    self.assertEqual(command("channelCfg")[0][1], mask)
+                    self.assertEqual(command("frameCfg")[0][:2], ["0", str(int(count) - 1)])
+                    self.assertEqual(page.locator("#f_fEnd").input_value(), str(int(count) - 1))
+                    self.assertEqual([row[-1] for row in command("chirpCfg")], tx_bits)
+            browser.close()
+
+    def test_cfg_browser_physics_agrees_with_python_for_each_preset(self):
+        root = Path(__file__).resolve().parents[1]
+        metric_map = {
+            "bandwidth": "effective_bandwidth_mhz",
+            "profileBins": "profile_bins",
+            "binSize": "bin_size_m",
+            "resolution": "range_resolution_m",
+            "maxRange": "theoretical_max_range_m",
+            "hpf1Range": "hpf1_cutoff_range_m",
+            "hpf2Range": "hpf2_cutoff_range_m",
+            "duty": "duty_cycle_pct",
+            "zeroDoppler": "zero_doppler_half_width_mps",
+            "uart": "estimated_uart_pct",
+            "baseUart": "base_uart_pct",
+        }
+        with sync_playwright() as playwright:
+            browser = self._new_browser(playwright)
+            page = browser.new_page()
+            page.goto((root / "radar_app.html").as_uri())
+            for name in ("near_docking_40m", "mid_fine_100m", "far_avoidance_250m"):
+                with self.subTest(preset=name):
+                    content = (root / "Config" / f"preset_{name}.cfg").read_text(encoding="utf-8")
+                    expected = analyze_cfg_physics(content)
+                    actual = page.evaluate("content => analyzeCfgPhysics(content)", content)
+                    self.assertEqual(actual["issues"], [])
+                    for js, py in metric_map.items():
+                        self.assertAlmostEqual(actual["metrics"][js], expected[py], places=10, msg=py)
+            browser.close()
+
+    def test_cfg_apply_guardrail_blocks_duty_and_uart_until_explicit_override(self):
+        cfg = (Path(__file__).resolve().parents[1] / "Config" / "profile-2944.cfg").read_text(encoding="utf-8")
+        uart_cfg = cfg.replace("256 5000", "1024 25000").replace("128 0 256 50", "16 0 1024 5")
+        cases = ((cfg.replace("256 50 1 0", "256 20 1 0"), "占空比"),
+                 (uart_cfg, "UART"))
+        with sync_playwright() as playwright:
+            browser = self._new_browser(playwright)
+            for invalid, reason in cases:
+                with self.subTest(reason=reason):
+                    page = self._open_mock_config_page(browser, cfg)
+                    page.locator("#tabRaw").click()
+                    editor = page.locator("#configEditor")
+                    editor.fill(invalid)
+                    self.assertIn(reason, page.locator("#cfgGuardrailIssues").inner_text(timeout=2000))
+                    apply = page.locator("#applyConfigBtn")
+                    override = page.locator("#cfgGuardrailOverride")
+                    self.assertFalse(override.is_checked())
+                    self.assertTrue(apply.is_disabled())
+                    apply.dispatch_event("click")
+                    self.assertEqual(page.evaluate("configConfirms"), [])
+                    self.assertEqual(page.evaluate("configMessages.filter(m => m.type === 'apply_config')"), [])
+
+                    override.check()
+                    apply.click()
+                    self.assertEqual(page.evaluate("configMessages.filter(m => m.type === 'apply_config')"), [
+                        {"type": "apply_config", "filename": "first.cfg", "content": invalid},
+                    ])
+                    self.assertEqual(len(page.evaluate("configConfirms")), 1)
+
+                    page.locator("#configSelect").select_option("next.cfg")
+                    self.assertFalse(override.is_checked())
+                    self.assertTrue(apply.is_disabled())
+                    page.evaluate("""content => sendConfigResponse({
+                        type: 'config_content', filename: 'first.cfg', content,
+                    })""", invalid)
+                    self.assertEqual(editor.input_value(), "")
+                    self.assertTrue(apply.is_disabled())
+                    page.evaluate("""content => sendConfigResponse({
+                        type: 'config_content', filename: 'next.cfg', content,
+                    })""", cfg)
+                    self.assertFalse(apply.is_disabled())
+                    apply.click()
+                    self.assertEqual(page.evaluate("configMessages.filter(m => m.type === 'apply_config').at(-1)"),
+                                     {"type": "apply_config", "filename": "next.cfg", "content": cfg})
+                    page.close()
+            browser.close()
+
+    def test_cfg_tab_switch_and_form_sample_edit_preserve_manual_beamforming(self):
+        cfg = (Path(__file__).resolve().parents[1] / "Config" / "profile-2944.cfg").read_text(encoding="utf-8")
+        manual = cfg.replace("channelCfg 15 1", "channelCfg 15 13").replace(
+            "chirpCfg 0 0 0 0 0 0 0 1", "txPhaseShiftCfg 0 0 36 8 0\nchirpCfg 0 0 0 0 0 0 0 13",
+        )
+        with sync_playwright() as playwright:
+            browser = self._new_browser(playwright)
+            page = self._open_mock_config_page(browser, cfg)
+            page.locator("#tabRaw").click()
+            editor = page.locator("#configEditor")
+            editor.fill(manual)
+            page.locator("#tabForm").click()
+            page.locator("#tabRaw").click()
+            self.assertEqual(editor.input_value(), manual)
+            page.locator("#tabForm").click()
+            page.locator("#f_samples").fill("128")
+            self.assertIn("channelCfg 15 13 0 0 0", editor.input_value())
+            self.assertIn("txPhaseShiftCfg 0 0 36 8 0\nchirpCfg 0 0 0 0 0 0 0 13", editor.input_value())
+            page.locator("#applyConfigBtn").click()
+            self.assertEqual(page.evaluate("configMessages.filter(m => m.type === 'apply_config')"), [{
+                "type": "apply_config", "filename": "first.cfg", "content": editor.input_value(),
+            }])
+            browser.close()
 
     def test_apply_status_shows_radar_error_reason_and_default_fallback(self):
         page_url = (Path(__file__).resolve().parents[1] / "radar_app.html").as_uri()
