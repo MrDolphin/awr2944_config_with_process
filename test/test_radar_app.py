@@ -773,6 +773,104 @@ class RadarAppTests(unittest.TestCase):
             self.assertTrue(page.evaluate('rangeProfileCanvas.toDataURL() === savedUncalibratedProfile'))
             browser.close()
 
+    def test_intensity_ppi_accepts_compact_and_legacy_profiles_and_rejects_invalid_bins(self):
+        with sync_playwright() as playwright:
+            browser = self._new_browser(playwright)
+            page = browser.new_page()
+            page.goto((Path(__file__).resolve().parents[1] / 'radar_app.html').as_uri())
+            result = page.evaluate("""() => {
+                const encode = profile => btoa(profile.map(v => String.fromCharCode(v & 255, v >> 8)).join(''));
+                const add = (seq, fields) => ingestIntensityPpi({generation:'compact-test', oldest_seq:1,
+                    spokes:[{seq, yaw_deg:seq, range_profile_bin_size_m:0.1, ...fields}]});
+                add(1, {profile_u16le:encode([0, 256, 65535])});
+                add(2, {range_profile:[65535, 0, 256]});
+                const accepted = intensityPpiState.spokes.map(({seq, range_profile}) =>
+                    [seq, range_profile instanceof Uint16Array, Array.from(range_profile)]);
+                const invalid = ['%%%%', 'AAAA' + String.fromCharCode(10) + 'AA==', 'AAAAAA', 'AAAAA===',
+                    btoa('abc'), encode([1]), encode(Array(2049).fill(1)), 123];
+                const compactRejected = invalid.map((profile_u16le, i) => !add(i + 3, {profile_u16le}));
+                const invalidArrays = [[1, 65536], [1, -1], [1, 1.5], [1, true], [1, '2'],
+                    [1], Array(2049).fill(1)];
+                const legacyRejected = invalidArrays.map((range_profile, i) => !add(i + 20, {range_profile}));
+                const max = encode(Array(2048).fill(65535));
+                return {accepted, compactRejected, legacyRejected,
+                    decodedMax:decodeProfileU16Le(max).length, badPadding:decodeProfileU16Le('AB=='),
+                    count:intensityPpiState.spokes.length};
+            }""")
+            self.assertEqual(result["accepted"], [[1, True, [0, 256, 65535]], [2, False, [65535, 0, 256]]])
+            self.assertTrue(all(result["compactRejected"]), result)
+            self.assertTrue(all(result["legacyRejected"]), result)
+            self.assertIsNone(result["badPadding"])
+            self.assertEqual((result["decodedMax"], result["count"]), (2048, 2))
+            browser.close()
+
+    def test_ppi_polar_lut_retains_gap_blind_zone_and_reuses_geometry_at_full_load(self):
+        with sync_playwright() as playwright:
+            browser = self._new_browser(playwright)
+            page = browser.new_page()
+            page.goto((Path(__file__).resolve().parents[1] / 'radar_app.html').as_uri())
+            result = page.evaluate("""() => {
+                canvas.width = 1024;
+                canvas.height = 512;
+                const profile = new Uint16Array(512).fill(100);
+                profile.fill(50000, 78, 84);
+                profile.fill(50000, 240, 256);
+                const spokes = Array.from({length:1024}, (_, i) =>
+                    ({yaw_deg:i * 300 / 1023, range_profile:profile}));
+                const options = {threshold:0, brightness:1, adaptive:false};
+                const sample = (bearing, bin, layer = null) => {
+                    const angle = bearing * Math.PI / 180;
+                    const r = Math.min(canvas.width, canvas.height) * 0.46 * bin / 511;
+                    const x = Math.floor(canvas.width / 2 + r * Math.sin(angle));
+                    const y = Math.floor(canvas.height / 2 - r * Math.cos(angle));
+                    const target = layer?.layerCtx ?? ctx;
+                    return Array.from(target.getImageData(x - (layer?.boxX ?? 0), y - (layer?.boxY ?? 0), 1, 1).data);
+                };
+                const stats = window.intensityPpiRendererStats;
+                const paint = (blind = 12) => paintIntensityPpi(spokes, 1, 511, blind, options);
+                const before = stats?.lutBuilds;
+                drawGrid360(511, 'm', '', true, PPI_FORWARD_REFERENCE);
+                const gridGap = sample(30, 245);
+                paint();
+                const first = {builds:stats?.lutBuilds, echo:sample(359, 245), gap:sample(30, 245),
+                    innerEcho:sample(359, 80), insideBlind:sample(50, 9),
+                    transparentGap:sample(30, 245, getIntensityPpiPolarLut(canvas.width, canvas.height))};
+                const timings = [];
+                const builds = [];
+                for (let i = 0; i < 3; i++) {
+                    paint();
+                    timings.push(stats?.lastRenderMs);
+                    builds.push(stats?.lutBuilds);
+                }
+                ppiRotationDeg = 90;
+                paint();
+                const rotated = {builds:stats?.lutBuilds, echo:sample(89, 245), gap:sample(120, 245)};
+                canvas.width += 2;
+                paint();
+                const resized = stats?.lutBuilds;
+                ppiRotationDeg = 0;
+                paint(100);
+                const maskedEcho = sample(359, 80);
+                return {before, first, rotated, resized, maskedEcho, gridGap, timings, builds, renderer:stats?.renderer,
+                    readOnly:stats && Object.isFrozen(stats)};
+            }""")
+            self.assertEqual(result.get("renderer"), "polar_lut_imagedata", result)
+            self.assertTrue(result["readOnly"])
+            self.assertEqual(result["first"]["builds"], result["before"] + 1)
+            self.assertEqual(result["builds"], [result["first"]["builds"]] * 3)
+            self.assertEqual(result["rotated"]["builds"], result["first"]["builds"])
+            self.assertEqual(result["resized"], result["rotated"]["builds"] + 1)
+            self.assertGreater(result["first"]["echo"][1], 200)
+            self.assertEqual(result["first"]["gap"], result["gridGap"])
+            self.assertEqual(result["first"]["transparentGap"], [0, 0, 0, 0])
+            self.assertGreater(result["rotated"]["echo"][1], 200)
+            self.assertLess(result["rotated"]["gap"][1], 90)
+            self.assertEqual(result["first"]["insideBlind"], [8, 12, 20, 255])
+            self.assertGreater(result["first"]["innerEcho"][1], 200)
+            self.assertLess(result["maskedEcho"][1], 90)
+            self.assertTrue(all(0 < ms < 500 for ms in result["timings"]), result)
+            browser.close()
+
     def test_ppi_wide_range_preserves_peaks_in_both_bins_without_changing_range_profile(self):
         from range_profile_axis import range_profile_bin_size_m
 

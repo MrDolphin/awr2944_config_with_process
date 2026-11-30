@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import importlib
 import json
 import struct
@@ -42,6 +43,60 @@ class FakeCliSerial:
 
 
 class RadarConfigSerialTests(unittest.IsolatedAsyncioTestCase):
+    async def test_websocket_stream_requests_compact_intensity_delta(self):
+        server = importlib.import_module("radar_server")
+        sent = asyncio.get_running_loop().create_future()
+        stamp = server.time.monotonic()
+        profile = [0, 65535, 256]
+        assembler = server.LiveScanAssembler(direction=1, zero_deg=0, mounting_yaw_deg=0,
+                                             mounting_roll_deg=0)
+        for when, angle in ((stamp - 0.04, 0), (stamp, 6)):
+            assembler.add_motor_sample(dict(query_started_monotonic_s=when,
+                                            query_completed_monotonic_s=when, angle_deg=angle))
+        assembler.add_frame(dict(frame_num=42, host_monotonic_s=stamp - 0.02,
+                                 points=[], range_profile=profile))
+
+        class FakeWebSocket:
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                raise StopAsyncIteration
+
+            async def send(self, message):
+                if not sent.done():
+                    sent.set_result(json.loads(message))
+
+        with (
+            patch.object(server, "latest_radar_frame", {"frame_num": 42, "points": []}),
+            patch.object(server, "gimbal_scan", dict(server.gimbal_scan, enabled=False)),
+            patch.object(server, "live_scan_assembler", assembler),
+            patch.object(server, "get_live_profile_delta", wraps=server.get_live_profile_delta) as delta,
+            patch.object(server, "websockets", types.SimpleNamespace(
+                exceptions=types.SimpleNamespace(ConnectionClosed=RuntimeError),
+            )),
+            patch.object(server.logger, "disabled", True),
+        ):
+            task = asyncio.create_task(server.handle_client(FakeWebSocket()))
+            try:
+                frame = await asyncio.wait_for(sent, timeout=2)
+            finally:
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+        delta.assert_called_once_with(None, 0, compact=True)
+        batch = frame["gimbal_scan"]["intensity_ppi"]
+        self.assertEqual(batch["encoding"], "u16le_b64_v1")
+        spoke, = batch["spokes"]
+        self.assertEqual(spoke["frame_num"], 42)
+        self.assertNotIn("range_profile", spoke)
+        self.assertEqual(struct.unpack("<3H", base64.b64decode(spoke["profile_u16le"])), tuple(profile))
+        with patch.object(server, "live_scan_assembler", None):
+            disabled = server.get_live_profile_delta(None, 0, compact=True)
+            self.assertEqual(disabled["state"], "disabled")
+            self.assertEqual(disabled["encoding"], "u16le_b64_v1")
+            self.assertNotIn("encoding", server.get_live_profile_delta(None, 0))
+
     async def apply_config(self, commands, replies, *, experimental_clock=False):
         server = importlib.import_module("radar_server")
         port = FakeCliSerial(replies)
@@ -206,7 +261,8 @@ class RadarSerialIntegrationTests(unittest.TestCase):
                        registration_clock_mode=mode, registration_rf_latency_s=0.055,
                        registration_rf_time_calibrated=True)
         stamp = server.time.monotonic()
-        payload = struct.pack("<II2H", 2, 4, 10, 20)
+        bins = [0, 65535] + list(range(50000, 50510))
+        payload = struct.pack("<II512H", 2, 1024, *bins)
         with patch.object(server, "live_scan_assembler", None), \
                 patch.object(server.pointcloud_recorder, "record_registration_event") as record, \
                 patch.object(server.pointcloud_recorder, "start", return_value="fixture") as start, \
@@ -222,7 +278,19 @@ class RadarSerialIntegrationTests(unittest.TestCase):
             self.assertEqual(event["status"], "registered")
             self.assertAlmostEqual(event["registration_monotonic_s"],
                                    frame["host_monotonic_s"] - 0.055)
-            profile, = server.get_live_profile_delta(None, 0)["spokes"]
+            legacy_delta = server.get_live_profile_delta(None, 0)
+            profile, = legacy_delta["spokes"]
+            compact_delta = server.get_live_profile_delta(None, 0, compact=True)
+            self.assertNotIn("encoding", legacy_delta)
+            self.assertEqual(compact_delta["encoding"], "u16le_b64_v1")
+            self.assertLess(len(json.dumps(compact_delta)), len(json.dumps(legacy_delta)) * 0.5)
+            compact_profile, = compact_delta["spokes"]
+            encoded = compact_profile.pop("profile_u16le")
+            self.assertNotIn("range_profile", compact_profile)
+            self.assertEqual(base64.b64decode(encoded, validate=True), payload[8:])
+            self.assertEqual(compact_profile, {key: value for key, value in profile.items()
+                                               if key != "range_profile"})
+            self.assertEqual(server.get_live_profile_delta(None, 0, compact=False), legacy_delta)
             with patch.dict(server.gimbal_scan, {"config": options}):
                 server.start_pointcloud_recording()
             for row in (event, profile, server.get_live_scan_snapshot(),

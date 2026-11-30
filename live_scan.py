@@ -8,16 +8,31 @@ radar acquisition-to-host latency is measured in the field.
 
 from __future__ import annotations
 
+import base64
 from collections import Counter, deque
 import math
+import struct
 import threading
 import uuid
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from scan_registration import (
     DEVICE_CPU_CLOCK, FRAME_COUNTER_CLOCK, HOST_PARSE_CLOCK,
     AngleSample, DeviceCycleClock, estimate_frame_yaw, register_points,
 )
+
+
+PROFILE_U16LE_ENCODING = "u16le_b64_v1"
+
+
+def encode_profile_u16le(profile: Sequence[int]) -> str:
+    """Encode integer TLV2 bins as little-endian uint16 in base64."""
+    for value in profile:
+        if type(value) is not int:
+            raise TypeError("profile bins must be integers")
+        if not 0 <= value <= 65535:
+            raise ValueError("profile bins must fit in uint16")
+    return base64.b64encode(struct.pack(f"<{len(profile)}H", *profile)).decode("ascii")
 
 
 class LiveScanAssembler:
@@ -377,7 +392,7 @@ class LiveScanAssembler:
             self._profiles.popleft()
 
     def profile_delta(self, generation: str | None, after_seq: int,
-                      *, max_spokes: int = 64) -> dict[str, Any]:
+                      *, max_spokes: int = 64, compact: bool = False) -> dict[str, Any]:
         """Return bounded registered TLV2 spokes for one WebSocket client.
 
         A generation change means the old sweep was invalidated; clients must
@@ -393,7 +408,7 @@ class LiveScanAssembler:
             truncated = same_generation and cursor < oldest_seq - 1
             batch = [profile for _, profile in self._profiles if profile["seq"] > cursor][:max_spokes]
             latest_seq = batch[-1]["seq"] if batch else cursor
-            return {
+            delta = {
                 "generation": self._profile_generation,
                 "oldest_seq": oldest_seq,
                 "latest_seq": latest_seq,
@@ -402,6 +417,16 @@ class LiveScanAssembler:
                 "spokes": batch,
                 **self.clock_metadata(),
             }
+        if compact:
+            # Encode the snapshot outside the registration lock. Retained spokes
+            # still carry their original bins for callers of the default format.
+            spokes = []
+            for profile in batch:
+                spoke = profile.copy()
+                spoke["profile_u16le"] = encode_profile_u16le(spoke.pop("range_profile"))
+                spokes.append(spoke)
+            delta.update(encoding=PROFILE_U16LE_ENCODING, spokes=spokes)
+        return delta
 
     @staticmethod
     def _angle_sample(sample: Mapping[str, Any]) -> AngleSample:

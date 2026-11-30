@@ -2577,6 +2577,17 @@
         let lastRangeProfile = [];
         let lastRangeProfileBinSizeM = null;
         const intensityPpiState = { generation: null, spokes: [], lastRenderAt: 0 };
+        const ANGLE_SLOTS = 7200;
+        const ANGLE_SLOTS_PER_DEG = ANGLE_SLOTS / 360;
+        const intensityPpiAngleToCell = new Int16Array(ANGLE_SLOTS);
+        let intensityPpiPolarLut = null;
+        let intensityPpiLutBuilds = 0;
+        let intensityPpiLastRenderMs = 0;
+        Object.defineProperty(window, 'intensityPpiRendererStats', {value: Object.freeze({
+            renderer: 'polar_lut_imagedata',
+            get lutBuilds() { return intensityPpiLutBuilds; },
+            get lastRenderMs() { return intensityPpiLastRenderMs; },
+        })});
         let strongIsolatedTracks = [];
         let gimbalScanEnabled = false;
         let latestGimbalScan = null;
@@ -3719,6 +3730,26 @@
             return reflectPpiBearing(bearing - ppiRotationDeg);
         }
 
+        function decodeProfileU16Le(encoded) {
+            if (typeof encoded !== 'string' || encoded.length > 5464 ||
+                encoded.length % 4 !== 0 || /[^A-Za-z0-9+/=]/.test(encoded)) return null;
+            let bytes;
+            try { bytes = atob(encoded); } catch { return null; }
+            if (bytes.length % 2) return null;
+            // atob accepts nonzero padding bits. The server emits canonical base64.
+            const padding = encoded.endsWith('==') ? 2 : encoded.endsWith('=') ? 1 : 0;
+            if (padding) {
+                const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+                const last = alphabet.indexOf(encoded[encoded.length - padding - 1]);
+                if (last % (1 << (2 * padding))) return null;
+            }
+            const profile = new Uint16Array(bytes.length / 2);
+            for (let i = 0; i < profile.length; i++) {
+                profile[i] = bytes.charCodeAt(i * 2) | (bytes.charCodeAt(i * 2 + 1) << 8);
+            }
+            return profile;
+        }
+
         function ingestIntensityPpi(batch) {
             if (!batch) return false;
             if (batch.state === 'disabled' || !batch.generation) {
@@ -3741,21 +3772,24 @@
             }
             const seen = new Set(intensityPpiState.spokes.map(spoke => spoke.seq));
             for (const spoke of batch.spokes || []) {
-                if (!Number.isSafeInteger(spoke.seq) || seen.has(spoke.seq) ||
-                    !Number.isFinite(spoke.yaw_deg) || !Array.isArray(spoke.range_profile) ||
-                    spoke.range_profile.length < 2 || spoke.range_profile.length > 2048 ||
-                    !spoke.range_profile.every(v => Number.isInteger(v) && v >= 0 && v <= 65535)) continue;
+                if (!spoke || !Number.isSafeInteger(spoke.seq) || seen.has(spoke.seq) ||
+                    !Number.isFinite(spoke.yaw_deg)) continue;
+                const compact = Object.hasOwn(spoke, 'profile_u16le');
+                const profile = compact ? decodeProfileU16Le(spoke.profile_u16le) : spoke.range_profile;
+                if (!profile || (!compact && !Array.isArray(profile)) ||
+                    profile.length < 2 || profile.length > 2048 ||
+                    (!compact && profile.findIndex(v => !Number.isInteger(v) || v < 0 || v > 65535) !== -1)) continue;
                 const binSize = Number(spoke.range_profile_bin_size_m);
                 const axisM = Number.isFinite(binSize) && binSize > 0 ? binSize : null;
                 const first = intensityPpiState.spokes[0];
-                if (first && (first.range_profile.length !== spoke.range_profile.length ||
+                if (first && (first.range_profile.length !== profile.length ||
                     first.axisM !== axisM)) {
                     intensityPpiState.spokes = [];
                     seen.clear();
                 }
                 intensityPpiState.spokes.push({
                     seq: spoke.seq, yaw_deg: spoke.yaw_deg,
-                    range_profile: spoke.range_profile, axisM,
+                    range_profile: profile, axisM,
                 });
                 seen.add(spoke.seq);
                 changed = true;
@@ -3977,8 +4011,123 @@
             return {firstBin, maxBin, step};
         }
 
+        function getIntensityPpiPolarLut(width, height) {
+            if (intensityPpiPolarLut?.width === width && intensityPpiPolarLut.height === height) {
+                return intensityPpiPolarLut;
+            }
+            const cx = width / 2;
+            const cy = height / 2;
+            const radiusPx = Math.min(width, height) * 0.46;
+            const boxX = Math.floor(cx - radiusPx);
+            const boxY = Math.floor(cy - radiusPx);
+            const boxWidth = Math.ceil(cx + radiusPx) - boxX;
+            const boxHeight = Math.ceil(cy + radiusPx) - boxY;
+            const radiusSquared = radiusPx * radiusPx;
+
+            // Find each row's span of pixel centers to size the arrays to the disc.
+            const rowStarts = new Int32Array(boxHeight);
+            const rowLengths = new Int32Array(boxHeight);
+            let pixelCount = 0;
+            for (let y = 0; y < boxHeight; y++) {
+                const dy = boxY + y + 0.5 - cy;
+                if (Math.abs(dy) > radiusPx) continue;
+                const halfWidth = Math.sqrt(radiusSquared - dy * dy);
+                const firstX = Math.ceil(cx - halfWidth - 0.5);
+                const lastX = Math.floor(cx + halfWidth - 0.5);
+                rowStarts[y] = firstX;
+                rowLengths[y] = lastX - firstX + 1;
+                pixelCount += rowLengths[y];
+            }
+            const pixelIndex = new Int32Array(pixelCount);
+            const normR = new Float32Array(pixelCount);
+            const screenAngleSlot = new Uint16Array(pixelCount);
+            const slotsPerRadian = ANGLE_SLOTS / (2 * Math.PI);
+            let i = 0;
+            for (let y = 0; y < boxHeight; y++) {
+                const dy = boxY + y + 0.5 - cy;
+                const endX = rowStarts[y] + rowLengths[y];
+                for (let x = rowStarts[y]; x < endX; x++, i++) {
+                    const dx = x + 0.5 - cx;
+                    pixelIndex[i] = y * boxWidth + x - boxX;
+                    normR[i] = Math.sqrt(dx * dx + dy * dy) / radiusPx;
+                    const slot = Math.floor(Math.atan2(dx, -dy) * slotsPerRadian);
+                    screenAngleSlot[i] = (slot + ANGLE_SLOTS) % ANGLE_SLOTS;
+                }
+            }
+
+            const layerCanvas = document.createElement('canvas');
+            layerCanvas.width = boxWidth;
+            layerCanvas.height = boxHeight;
+            const layerCtx = layerCanvas.getContext('2d');
+            const image = layerCtx.createImageData(boxWidth, boxHeight);
+            const pixels = new Uint32Array(image.data.buffer);
+            intensityPpiLutBuilds++;
+            intensityPpiPolarLut = {width, height, boxX, boxY, layerCanvas, layerCtx,
+                image, pixels, pixelIndex, normR, screenAngleSlot};
+            return intensityPpiPolarLut;
+        }
+
+        function paintIntensityPpiLayer(cells, {firstBin, maxBin, step}, scale, contrast, {threshold, brightness}) {
+            const lut = getIntensityPpiPolarLut(canvas.width, canvas.height);
+            const angleToCell = intensityPpiAngleToCell;
+            angleToCell.fill(-1);
+            const groupCount = Math.floor((maxBin - firstBin) / step) + 1;
+            const cellGroupBuckets = new Uint8Array(cells.length * groupCount);
+            for (let cellIndex = 0; cellIndex < cells.length; cellIndex++) {
+                const cell = cells[cellIndex];
+                // Reversing the angular direction swaps the edges. Keep the
+                // original width and wrap the slots at north.
+                const bearingStart = yawToPpiBearing(cell.end_deg);
+                const widthDeg = cell.end_deg - cell.start_deg;
+                let slotStart = Math.ceil(bearingStart * ANGLE_SLOTS_PER_DEG - 0.5);
+                let slotEnd = Math.floor((bearingStart + widthDeg) * ANGLE_SLOTS_PER_DEG - 0.5);
+                if (widthDeg > 0 && slotEnd < slotStart) {
+                    slotStart = slotEnd = Math.floor((bearingStart + widthDeg / 2) * ANGLE_SLOTS_PER_DEG);
+                }
+                for (let slot = slotStart; slot <= slotEnd; slot++) {
+                    angleToCell[slot % ANGLE_SLOTS] = cellIndex;
+                }
+
+                for (let g = 0, bin = firstBin; g < groupCount; g++, bin += step) {
+                    const lastBin = Math.min(maxBin, bin + step - 1);
+                    const peak = ppiRangeGroupPeak(cell.spoke.range_profile, bin, lastBin, contrast.background);
+                    const value = normalizePpiIntensityResidual(peak, contrast);
+                    if (value <= threshold) continue;
+                    const adjusted = (value - threshold) / (1 - threshold);
+                    cellGroupBuckets[cellIndex * groupCount + g] = Math.max(1, Math.min(15, Math.ceil(adjusted * 15)));
+                }
+            }
+
+            // Build native-endian words from RGBA bytes so the same writes work
+            // on either byte order. Bucket zero is fully transparent.
+            const colors = new Uint32Array(16);
+            const rgba = new Uint8ClampedArray(colors.buffer);
+            for (let bucket = 1; bucket < colors.length; bucket++) {
+                const offset = bucket * 4;
+                rgba[offset] = 30;
+                rgba[offset + 1] = 255;
+                rgba[offset + 2] = 80;
+                rgba[offset + 3] = 255 * Math.min(0.95, (0.08 + 0.88 * bucket / 15) * brightness);
+            }
+
+            const {pixels, pixelIndex, normR, screenAngleSlot} = lut;
+            pixels.fill(0);
+            const firstEdge = firstBin - 0.5;
+            const minBinCoord = Math.max(0, firstEdge);
+            for (let i = 0; i < pixelIndex.length; i++) {
+                const cell = angleToCell[screenAngleSlot[i]];
+                if (cell === -1) continue;
+                const binCoord = normR[i] / scale;
+                if (binCoord < minBinCoord || binCoord > maxBin) continue;
+                const group = Math.floor((binCoord - firstEdge) / step);
+                pixels[pixelIndex[i]] = colors[cellGroupBuckets[cell * groupCount + group]];
+            }
+            lut.layerCtx.putImageData(lut.image, 0, 0);
+            ctx.drawImage(lut.layerCanvas, lut.boxX, lut.boxY);
+        }
+
         function paintIntensityPpi(spokes, binSize, axisMax, blindZone, options, historical = false, cells = null) {
-            const {threshold, brightness, adaptive} = options;
+            const started = performance.now();
             drawGrid360(axisMax, binSize ? 'm' : 'bin', historical
                 ? '历史 TLV2 · 未采样方位留白' : 'TLV2 强度 PPI · 未采样方位留白', true,
                 spokes.length ? PPI_FORWARD_REFERENCE : PPI_NO_ANGLE_REFERENCE);
@@ -4015,53 +4164,21 @@
                 ctx.fillText(`盲区 ${blindZone.toFixed(2)}m`, cx, cy + 4);
                 ctx.restore();
             };
-            if (!spokes.length) {
-                paintBlindZone();
-                return;
-            }
-            const {firstBin, maxBin, step} = intensityPpiBinWindow(
-                spokes[0].range_profile.length, binSize, axisMax, blindZone);
-            if (maxBin < firstBin) {
-                paintBlindZone();
-                return;
-            }
-            const contrast = options.contrastModel || buildIntensityPpiContrastModel(spokes, firstBin, maxBin, step, adaptive);
-            if (!(contrast.ceiling > contrast.floor)) {
-                paintBlindZone();
-                return;
-            }
-            const paths = Array.from({length: 16}, () => new Path2D());
-            const scale = binSize ? binSize / axisMax : 1 / maxBin;
-            for (const cell of cells || buildIntensityPpiCells(spokes, historical)) {
-                const spoke = cell.spoke;
-                // Reversing direction swaps the edges. Advance by the original width so
-                // a cell straddling zero stays a short arc instead of wrapping a whole turn.
-                const start = (yawToPpiBearing(cell.end_deg) - 90) * Math.PI / 180;
-                const end = start + (cell.end_deg - cell.start_deg) * Math.PI / 180;
-                for (let bin = firstBin; bin <= maxBin; bin += step) {
-                    const lastBin = Math.min(maxBin, bin + step - 1);
-                    const peak = ppiRangeGroupPeak(spoke.range_profile, bin, lastBin, contrast.background);
-                    const value = normalizePpiIntensityResidual(peak, contrast);
-                    if (value <= threshold) continue;
-                    const adjusted = (value - threshold) / (1 - threshold);
-                    const bucket = Math.max(1, Math.min(15, Math.ceil(adjusted * 15)));
-                    const r0 = radiusPx * Math.max(0, bin - 0.5) * scale;
-                    const r1 = radiusPx * Math.min(maxBin, lastBin + 0.5) * scale;
-                    const path = paths[bucket];
-                    path.moveTo(cx + Math.cos(start) * r0, cy + Math.sin(start) * r0);
-                    path.arc(cx, cy, r1, start, end);
-                    path.arc(cx, cy, r0, end, start, true);
-                    path.closePath();
+            if (spokes.length && radiusPx > 0) {
+                const binWindow = intensityPpiBinWindow(spokes[0].range_profile.length, binSize, axisMax, blindZone);
+                const {firstBin, maxBin, step} = binWindow;
+                if (maxBin >= firstBin) {
+                    const contrast = options.contrastModel || buildIntensityPpiContrastModel(
+                        spokes, firstBin, maxBin, step, options.adaptive);
+                    if (contrast.ceiling > contrast.floor) {
+                        const scale = binSize ? binSize / axisMax : 1 / maxBin;
+                        paintIntensityPpiLayer(cells || buildIntensityPpiCells(spokes, historical),
+                            binWindow, scale, contrast, options);
+                    }
                 }
             }
-            ctx.save();
-            for (let bucket = 1; bucket < paths.length; bucket++) {
-                ctx.fillStyle = `rgba(30, 255, 80, ${Math.min(0.95,
-                    (0.08 + 0.88 * bucket / 15) * brightness)})`;
-                ctx.fill(paths[bucket]);
-            }
-            ctx.restore();
             paintBlindZone();
+            intensityPpiLastRenderMs = performance.now() - started;
         }
 
         function drawGimbalScanPoints(points) {
@@ -4708,12 +4825,7 @@
         }
 
         function decodeHistoricalProfile(encoded) {
-            if (typeof encoded !== 'string' || encoded.length > 5464) return [];
-            let bytes;
-            try { bytes = atob(encoded); } catch { return []; }
-            if (bytes.length % 2) return [];
-            return Array.from({length: bytes.length / 2}, (_, i) =>
-                bytes.charCodeAt(i * 2) | (bytes.charCodeAt(i * 2 + 1) << 8));
+            return decodeProfileU16Le(encoded) ?? [];
         }
 
         function renderHistoricalIntensityPpi(frame = null) {

@@ -1,5 +1,8 @@
+import base64
+import json
 import math
 import inspect
+import struct
 import unittest
 
 from live_scan import LiveScanAssembler
@@ -437,6 +440,46 @@ class LiveScanAssemblerTests(unittest.TestCase):
         cleared = scan.profile_delta(first["generation"], second["latest_seq"])
         self.assertNotEqual(cleared["generation"], first["generation"])
         self.assertEqual(cleared["spokes"], [])
+
+    def test_profile_u16le_encoder_checks_type_and_range(self):
+        from live_scan import encode_profile_u16le
+
+        self.assertEqual(base64.b64decode(encode_profile_u16le((0, 256, 65535))),
+                         b"\x00\x00\x00\x01\xff\xff")
+        for invalid in (True, 1.0, "1", None):
+            with self.subTest(invalid=invalid), self.assertRaises(TypeError):
+                encode_profile_u16le([invalid])
+        for invalid in (-1, 65536):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                encode_profile_u16le([invalid])
+
+    def test_compact_profile_delta_is_lossless_and_preserves_legacy_spokes(self):
+        scan = LiveScanAssembler(direction=1, zero_deg=0, mounting_yaw_deg=0,
+                                 mounting_roll_deg=0)
+        profile = [0, 65535] + list(range(50000, 50510))
+        scan.add_motor_sample(sample(1.0, 0))
+        scan.add_frame(dict(frame(42, 1.02), range_profile=profile, range_profile_bin_size_m=0.05))
+        scan.add_motor_sample(sample(1.04, 6))
+
+        legacy = scan.profile_delta(None, 0)
+        compact = scan.profile_delta(None, 0, compact=True)
+        self.assertNotIn("encoding", legacy)
+        self.assertEqual(compact["encoding"], "u16le_b64_v1")
+        self.assertLess(len(json.dumps(compact)), len(json.dumps(legacy)) * 0.5)
+        compact_spoke, = compact["spokes"]
+        self.assertNotIn("range_profile", compact_spoke)
+        encoded = compact_spoke["profile_u16le"]
+        decoded = list(struct.unpack("<512H", base64.b64decode(encoded, validate=True)))
+        self.assertEqual(decoded, profile)
+        restored = dict(compact)
+        restored.pop("encoding")
+        restored["spokes"] = [{k: v for k, v in compact_spoke.items() if k != "profile_u16le"}
+                              | {"range_profile": decoded}]
+        self.assertEqual(restored, legacy)
+        compact_spoke["yaw_deg"] = -123
+        self.assertEqual(scan.profile_delta(None, 0, compact=False), legacy)
+        empty = scan.profile_delta(compact["generation"], compact["latest_seq"], compact=True)
+        self.assertEqual((empty["spokes"], empty["encoding"]), ([], "u16le_b64_v1"))
 
     def test_unregistered_or_invalid_tlv2_never_becomes_a_spoke(self):
         scan = LiveScanAssembler(direction=1, zero_deg=0, mounting_yaw_deg=0,

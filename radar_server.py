@@ -33,7 +33,7 @@ from qd4310_motor import (
     Qd4310Motor, list_qdrive_ports, next_status_poll, status_poll_period_ns,
     validate_direction, validate_rpm,
 )
-from live_scan import LiveScanAssembler
+from live_scan import PROFILE_U16LE_ENCODING, LiveScanAssembler
 from scan_registration import FRAME_COUNTER_CLOCK, HOST_PARSE_CLOCK, EncoderDirectionVerifier
 from range_profile_axis import range_profile_bin_size_m
 from tools.analyze_scan_timing import frame_period_from_metadata
@@ -1034,16 +1034,19 @@ def get_live_scan_snapshot():
     return snapshot
 
 
-def get_live_profile_delta(generation, after_seq):
+def get_live_profile_delta(generation, after_seq, *, compact=False):
     assembler = live_scan_assembler
     if assembler is None:
-        return {
+        delta = {
             "state": "disabled", "generation": None, "oldest_seq": 0,
             "latest_seq": 0, "has_more": False, "truncated": False,
             "spokes": [], "time_basis": HOST_PARSE_CLOCK,
             "rf_latency_s": 0.0, "rf_time_calibrated": False,
         }
-    return assembler.profile_delta(generation, after_seq)
+        if compact:
+            delta["encoding"] = PROFILE_U16LE_ENCODING
+        return delta
+    return assembler.profile_delta(generation, after_seq, compact=compact)
 
 def get_recording_status():
     _sync_recording_status()
@@ -1702,7 +1705,7 @@ async def handle_client(websocket):
                             gimbal_scan["last_update_s"] = time.time()
                         live_status = get_live_scan_snapshot()
                         profile_batch = get_live_profile_delta(
-                            last_profile_generation, last_profile_seq
+                            last_profile_generation, last_profile_seq, compact=True
                         )
                         if live_status["state"] != "disabled":
                             gimbal_scan["combined_points"] = live_status["points"]
