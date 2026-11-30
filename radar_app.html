@@ -1668,6 +1668,7 @@
                             <label>dB 窗宽 <input id="ppiDbSpanInput" type="number" min="5" max="80" step="1" value="40"></label>
                             <label><input id="ppiCfarOverlayToggle" type="checkbox"> OS-CFAR 叠加</label>
                             <label>CFAR 门限 (dB) <input id="ppiCfarThresholdDbInput" type="number" min="3" max="30" step="0.5" value="10"></label>
+                            <label><input id="ppiTrackOverlayToggle" type="checkbox"> 强度跟踪</label>
                         </div>
                         <div id="ppiCoverageStatus" role="status">方位覆盖：等待服务端诊断；外圈短刻度表示采样位置，不是目标</div>
                         <div id="historicalGapPanel" hidden>
@@ -3788,15 +3789,17 @@
         function ingestIntensityPpi(batch) {
             if (!batch) return false;
             if (batch.state === 'disabled' || !batch.generation) {
-                const changed = intensityPpiState.spokes.length > 0;
+                const changed = intensityPpiState.generation !== null;
                 intensityPpiState.generation = null;
                 intensityPpiState.spokes = [];
+                if (changed) resetIntensityPpiTracks();
                 return changed;
             }
             let changed = false;
             if (intensityPpiState.generation !== batch.generation || batch.truncated) {
                 intensityPpiState.generation = batch.generation;
                 intensityPpiState.spokes = [];
+                resetIntensityPpiTracks();
                 changed = true;
             }
             const oldest = Number(batch.oldest_seq);
@@ -3821,9 +3824,10 @@
                     first.axisM !== axisM)) {
                     intensityPpiState.spokes = [];
                     seen.clear();
+                    resetIntensityPpiTracks();
                 }
                 intensityPpiState.spokes.push({
-                    seq: spoke.seq, yaw_deg: spoke.yaw_deg,
+                    seq: spoke.seq, yaw_deg: spoke.yaw_deg, host_monotonic_s: spoke.host_monotonic_s,
                     range_profile: profile, axisM,
                 });
                 seen.add(spoke.seq);
@@ -3933,7 +3937,8 @@
             guardRange = 2, trainRange = 4, guardAzimuth = 1, trainAzimuth = 2,
             orderQuantile = 0.75, thresholdDb = 10, minRangeBin = 1,
             minValidRefs = null, wrapAzimuth = true
-        } = {}, {validMask = null, azimuthDeg = null, maxAzimuthGapDeg = null, azimuthEdgeMask = null} = {}) {
+        } = {}, {validMask = null, azimuthDeg = null, maxAzimuthGapDeg = null, azimuthEdgeMask = null,
+            cutRows = null} = {}) {
             const widths = [guardRange, trainRange, guardAzimuth, trainAzimuth, minRangeBin];
             if (widths.some(value => !Number.isInteger(value) || value < 0) ||
                 !(trainRange || trainAzimuth) || !(orderQuantile > 0 && orderQuantile <= 1) ||
@@ -3958,6 +3963,7 @@
             const refCount = Array.from({length: rows}, () => new Int32Array(bins));
             const refs = new Float64Array(Math.min(nominal, rows * bins));
             for (let row = 0; row < rows; row++) {
+                if (cutRows !== null && !cutRows[row]) continue;
                 const trainingRows = neighbors[row].map(neighbor => ({
                     values: intensityDb[neighbor.row], mask: validMask?.[neighbor.row],
                     guarded: neighbor.distance <= guardAzimuth
@@ -4085,6 +4091,431 @@
             });
         }
 
+        // Keep the clustering and filter conventions aligned with polar_target_tracker.py.
+        function polarTrackXY(distance, yaw) {
+            const angle = yaw * Math.PI / 180;
+            return [-distance * Math.sin(angle), distance * Math.cos(angle)];
+        }
+
+        function polarTrackYaw(x, y) {
+            const yaw = Math.atan2(-x, y) * 180 / Math.PI;
+            return (yaw < 0 ? yaw + 360 : yaw) % 360;
+        }
+
+        function polarClusterAzimuthGeometry(angles, wrap, maxGap, edgeMask) {
+            const rows = angles.length;
+            const forward = angles.map((angle, row) => normalizePpiDegrees(angles[(row + 1) % rows] - angle));
+            const reverse = forward.map(gap => normalizePpiDegrees(-gap));
+            const sum = values => values.reduce((total, value) => total + value, 0);
+            const increasing = rows === 2 ? angles[1] > angles[0] : sum(forward) <= sum(reverse);
+            const gaps = increasing ? forward : reverse;
+            const links = gaps.map((gap, row) => (wrap || row < rows - 1) &&
+                (edgeMask === null || Boolean(edgeMask[row])) &&
+                (maxGap === null || (gap > 0 && gap <= maxGap + 1e-12)));
+            const connected = gaps.filter((gap, row) => links[row] && gap > 0).sort((a, b) => a - b);
+            const mid = Math.floor(connected.length / 2);
+            const nominal = connected.length
+                ? (connected[mid] + connected[Math.floor((connected.length - 1) / 2)]) / 2 : 0;
+            const after = gaps.map((gap, row) => links[row] ? gap / 2 : Math.min(nominal / 2, gap / 4));
+            const before = after.map((_, row) => after[(row + rows - 1) % rows]);
+            return {links, left: increasing ? before : after, right: increasing ? after : before};
+        }
+
+        function summarizePolarIntensityCluster(id, component, angles, left, right, cfar, binSizeM) {
+            let sine = 0, cosine = 0, totalWeight = 0, weightedBin = 0;
+            let minBin = Infinity, maxBin = -Infinity, peakMargin = -Infinity;
+            let peakScr = -Infinity, totalScr = 0, area = 0;
+            const occupied = new Set();
+            for (const [row, bin] of component) {
+                occupied.add(row);
+                const angle = angles[row] * Math.PI / 180;
+                const margin = cfar.marginDb[row][bin];
+                const scr = margin + (cfar.thresholdDbMap[row][bin] - cfar.noiseFloorDb[row][bin]);
+                const weight = 10 ** (Math.min(60, Math.max(0, margin)) / 10);
+                minBin = Math.min(minBin, bin);
+                maxBin = Math.max(maxBin, bin);
+                peakMargin = Math.max(peakMargin, margin);
+                peakScr = Math.max(peakScr, scr);
+                totalScr += scr;
+                totalWeight += weight;
+                weightedBin += weight * bin;
+                sine += weight * Math.sin(angle);
+                cosine += weight * Math.cos(angle);
+                const radialArea = (bin + .5) ** 2 - Math.max(bin - .5, 0) ** 2;
+                area += radialArea * (left[row] + right[row]) * Math.PI / 180;
+            }
+            const ordered = [...occupied].sort((a, b) => angles[a] - angles[b] || a - b);
+            let largestGap = -Infinity, start = 0;
+            ordered.forEach((row, i) => {
+                const next = ordered[(i + 1) % ordered.length];
+                const gap = angles[next] + (i === ordered.length - 1 ? 360 : 0) - angles[row];
+                const uncovered = gap - right[row] - left[next];
+                if (uncovered > largestGap) {
+                    largestGap = uncovered;
+                    start = normalizePpiDegrees(angles[next] - left[next]);
+                }
+            });
+            const yaw = Math.hypot(sine, cosine) > 1e-12 * totalWeight
+                ? polarTrackYaw(-sine, cosine) : angles[component[0][0]];
+            const rangeBin = weightedBin / totalWeight;
+            const rangeM = binSizeM === null ? null : rangeBin * binSizeM;
+            const [x, y] = rangeM === null ? [null, null] : polarTrackXY(rangeM, yaw);
+            return {cluster_id: id, range_bin: rangeBin, range_m: rangeM, azimuth_deg: yaw, x_m: x, y_m: y,
+                peak_scr_db: peakScr, mean_scr_db: totalScr / component.length, peak_margin_db: peakMargin,
+                cell_count: component.length, range_min_bin: minBin, range_max_bin: maxBin,
+                azimuth_start_deg: start, azimuth_span_deg: 360 - Math.max(0, Math.min(360, largestGap)),
+                area_m2: binSizeM === null ? null : .5 * binSizeM ** 2 * area};
+        }
+
+        function extractPolarIntensityClusters(cfar, azimuthDeg, {
+            binSizeM = null, connectivity = 8, minCells = 1, wrapAzimuth = true, minMarginDb = 0,
+            maxAzimuthGapDeg = null, azimuthEdgeMask = null
+        } = {}) {
+            if (![4, 8].includes(connectivity) || !Number.isInteger(minCells) || minCells < 1 ||
+                !Number.isFinite(minMarginDb) || (binSizeM !== null &&
+                    (!Number.isFinite(binSizeM) || binSizeM <= 0))) {
+                throw new RangeError('Invalid polar cluster configuration');
+            }
+            const {marginDb, noiseFloorDb, thresholdDbMap, detections} = cfar;
+            const rows = marginDb.length, bins = rows ? marginDb[0].length : 0;
+            if (azimuthDeg.length !== rows || Array.from(azimuthDeg).some(yaw => !Number.isFinite(yaw)) ||
+                [marginDb, noiseFloorDb, thresholdDbMap, detections].some(grid =>
+                    grid.length !== rows || grid.some(row => row.length !== bins)) ||
+                (azimuthEdgeMask !== null && azimuthEdgeMask.length !== rows) ||
+                (maxAzimuthGapDeg !== null && !(maxAzimuthGapDeg > 0 && maxAzimuthGapDeg <= 360))) {
+                throw new RangeError('Expected matching polar CFAR grids, finite azimuths and valid edges');
+            }
+            const angles = Array.from(azimuthDeg, normalizePpiDegrees);
+            const {links, left, right} = polarClusterAzimuthGeometry(angles, wrapAzimuth,
+                maxAzimuthGapDeg, azimuthEdgeMask);
+            const active = detections.map((line, row) => Uint8Array.from(line, (hit, bin) => {
+                const margin = marginDb[row][bin];
+                const scr = margin + (thresholdDbMap[row][bin] - noiseFloorDb[row][bin]);
+                return hit && Number.isFinite(margin) && Number.isFinite(scr) && margin >= minMarginDb;
+            }));
+            const clusters = [];
+            const diagonal = connectivity === 8 ? 1 : 0;
+            for (let row = 0; row < rows; row++) {
+                for (let bin = 0; bin < bins; bin++) {
+                    if (!active[row][bin]) continue;
+                    const component = [];
+                    const visit = (r, b) => {
+                        if (!active[r][b]) return;
+                        active[r][b] = 0;
+                        component.push([r, b]);
+                    };
+                    visit(row, bin);
+                    for (const [r, b] of component) {
+                        visit(r, b - 1);
+                        visit(r, b + 1);
+                        if (rows < 2) continue;
+                        const previous = (r + rows - 1) % rows;
+                        for (let delta = -diagonal; delta <= diagonal; delta++) {
+                            if (links[previous]) visit(previous, b + delta);
+                            if (links[r]) visit((r + 1) % rows, b + delta);
+                        }
+                    }
+                    if (component.length >= minCells) {
+                        clusters.push(summarizePolarIntensityCluster(clusters.length + 1, component,
+                            angles, left, right, cfar, binSizeM));
+                    }
+                }
+            }
+            return clusters;
+        }
+
+        function assignPolarTracks(costs, gate) {
+            // Rectangular Hungarian assignment. Dummy costs favor maximum gated
+            // cardinality, then minimum total innovation among those assignments.
+            const rows = costs.length, detections = costs[0].length;
+            const columns = rows + detections, unmatched = (rows + 1) * gate;
+            const u = new Float64Array(rows + 1), v = new Float64Array(columns + 1);
+            const owner = new Int32Array(columns + 1), previous = new Int32Array(columns + 1);
+            for (let row = 1; row <= rows; row++) {
+                owner[0] = row;
+                let column = 0;
+                const slack = new Float64Array(columns + 1).fill(Infinity);
+                const used = new Uint8Array(columns + 1);
+                do {
+                    used[column] = 1;
+                    const source = owner[column];
+                    let delta = Infinity, nextColumn = 0;
+                    for (let target = 1; target <= columns; target++) {
+                        if (used[target]) continue;
+                        const cost = target <= detections ? costs[source - 1][target - 1] : unmatched;
+                        const reduced = cost - u[source] - v[target];
+                        if (reduced < slack[target]) {
+                            slack[target] = reduced;
+                            previous[target] = column;
+                        }
+                        if (slack[target] < delta) {
+                            delta = slack[target];
+                            nextColumn = target;
+                        }
+                    }
+                    for (let target = 0; target <= columns; target++) {
+                        if (used[target]) {
+                            u[owner[target]] += delta;
+                            v[target] -= delta;
+                        } else {
+                            slack[target] -= delta;
+                        }
+                    }
+                    column = nextColumn;
+                } while (owner[column]);
+                while (column) {
+                    const parent = previous[column];
+                    owner[column] = owner[parent];
+                    column = parent;
+                }
+            }
+            return Array.from(owner.slice(1, detections + 1)).flatMap((row, col) =>
+                row ? [[row - 1, col]] : []);
+        }
+
+        const polarTrackDot = (a, b) => a.reduce((sum, value, i) => sum + value * b[i], 0);
+        const polarTrackTranspose = matrix => matrix[0].map((_, col) => matrix.map(row => row[col]));
+        function polarTrackMultiply(a, b) {
+            const columns = polarTrackTranspose(b);
+            return a.map(row => columns.map(col => polarTrackDot(row, col)));
+        }
+
+        function polarTrackAdd(a, b) {
+            return a.map((row, i) => row.map((value, j) => value + b[i][j]));
+        }
+
+        function polarTrackInnovationInverse(covariance, noise) {
+            const a = covariance[0][0] + noise[0][0], b = covariance[0][1] + noise[0][1];
+            const c = covariance[1][0] + noise[1][0], d = covariance[1][1] + noise[1][1];
+            const determinant = a * d - b * c;
+            return [[d / determinant, -b / determinant], [-c / determinant, a / determinant]];
+        }
+
+        class PolarIntensityTracker {
+            constructor({
+                processAccelStd = .6, measurementRangeStd = 1, measurementAzimuthStdDeg = 1.5,
+                measurementStdFloor = .5, gateMahalanobisSq = 9.21, maxGateDistance = 12,
+                confirmHits = 3, confirmWindow = 5, maxMissedTentative = 2, maxMissedConfirmed = 4,
+                maxTrailLength = 24, initialVelocityStd = 3
+            } = {}, {units = 'm'} = {}) {
+                if (!['m', 'bin'].includes(units) ||
+                    [processAccelStd, measurementRangeStd, measurementAzimuthStdDeg].some(value =>
+                        !Number.isFinite(value) || value < 0) ||
+                    [measurementStdFloor, gateMahalanobisSq, maxGateDistance, initialVelocityStd].some(value =>
+                        !Number.isFinite(value) || value <= 0) ||
+                    !Number.isInteger(confirmHits) || !Number.isInteger(confirmWindow) ||
+                    confirmHits < 1 || confirmHits > confirmWindow ||
+                    [maxMissedTentative, maxMissedConfirmed, maxTrailLength].some(value =>
+                        !Number.isInteger(value) || value < 0)) {
+                    throw new RangeError('Invalid polar tracker configuration');
+                }
+                this.config = {processAccelStd, measurementRangeStd, measurementAzimuthStdDeg,
+                    measurementStdFloor, gateMahalanobisSq, maxGateDistance, confirmHits, confirmWindow,
+                    maxMissedTentative, maxMissedConfirmed, maxTrailLength, initialVelocityStd};
+                this.units = units;
+                this.reset();
+            }
+
+            reset() {
+                this.states = [];
+                this.nextId = 1;
+                this.generation = null;
+                this.timestamp = null;
+            }
+
+            snapshot(track) {
+                const [x, y, vx, vy] = track.state;
+                const distance = Math.hypot(x, y), speed = Math.hypot(vx, vy);
+                const cluster = track.cluster, metric = this.units === 'm';
+                return {track_id: track.id, status: track.confirmed ? 'confirmed' : 'tentative', units: this.units,
+                    x, y, vx, vy, range_val: distance, range_m: metric ? distance : null, azimuth_deg: polarTrackYaw(x, y),
+                    speed, heading_deg: speed > 1e-9 ? polarTrackYaw(vx, vy) : null, peak_scr_db: cluster.peak_scr_db,
+                    area_m2: metric ? cluster.area_m2 : null, cell_count: cluster.cell_count, hits: track.hits,
+                    age: track.age, missed: track.missed, hit_history: track.history.slice(),
+                    range_min_bin: cluster.range_min_bin, range_max_bin: cluster.range_max_bin,
+                    azimuth_start_deg: cluster.azimuth_start_deg, azimuth_span_deg: cluster.azimuth_span_deg,
+                    trail: track.trail.map(point => point.slice())};
+            }
+
+            get tracks() { return this.states.map(track => this.snapshot(track)); }
+            get confirmedTracks() { return this.states.filter(track => track.confirmed).map(track => this.snapshot(track)); }
+
+            measurement(cluster) {
+                const distance = this.units === 'm' ? cluster.range_m : cluster.range_bin;
+                const yaw = cluster.azimuth_deg;
+                if (!Number.isFinite(distance) || distance < 0 || !Number.isFinite(yaw)) {
+                    throw new RangeError('Cluster must have finite range in tracker units and finite azimuth');
+                }
+                const {measurementStdFloor, measurementRangeStd, measurementAzimuthStdDeg} = this.config;
+                const radial = polarTrackXY(1, yaw), tangential = [-radial[1], radial[0]];
+                const rangeVar = Math.max(measurementStdFloor, measurementRangeStd) ** 2;
+                const crossVar = Math.max(measurementStdFloor, distance * measurementAzimuthStdDeg * Math.PI / 180) ** 2;
+                const noise = radial.map((a, i) => radial.map((b, j) =>
+                    rangeVar * a * b + crossVar * tangential[i] * tangential[j]));
+                return {center: radial.map(value => value * distance), noise};
+            }
+
+            record(track, hit) {
+                const {confirmWindow, confirmHits, maxTrailLength} = this.config;
+                track.age++;
+                track.hits += Number(hit);
+                track.missed = hit ? 0 : track.missed + 1;
+                track.history.push(hit);
+                if (track.history.length > confirmWindow) track.history.shift();
+                track.confirmed ||= track.history.filter(Boolean).length >= confirmHits;
+                if (maxTrailLength) {
+                    track.trail.push(track.state.slice(0, 2));
+                    if (track.trail.length > maxTrailLength) track.trail.shift();
+                }
+            }
+
+            retain(track) {
+                const {maxMissedConfirmed, maxMissedTentative, confirmWindow, confirmHits} = this.config;
+                if (track.confirmed) return track.missed <= maxMissedConfirmed;
+                return track.missed <= maxMissedTentative &&
+                    track.history.filter(Boolean).length + Math.max(0, confirmWindow - track.age) >= confirmHits;
+            }
+
+            match(group, remaining, measurements) {
+                if (!group.length || !remaining.length) return [];
+                const {gateMahalanobisSq, maxGateDistance} = this.config;
+                const maxDistanceSq = maxGateDistance ** 2;
+                const gatedColumns = new Set();
+                const costs = group.map(track => remaining.map((index, col) => {
+                    const {center, noise} = measurements[index];
+                    const residual = center.map((value, i) => value - track.state[i]);
+                    if (polarTrackDot(residual, residual) > maxDistanceSq) return Infinity;
+                    const inverse = polarTrackInnovationInverse(track.covariance, noise);
+                    const distance = polarTrackDot(residual, inverse.map(row => polarTrackDot(row, residual)));
+                    if (!(distance <= gateMahalanobisSq)) return Infinity;
+                    gatedColumns.add(col);
+                    return distance;
+                }));
+                if (!gatedColumns.size) return [];
+                const rows = costs.flatMap((cost, row) => cost.some(Number.isFinite) ? [row] : []);
+                const columns = [...gatedColumns].sort((a, b) => a - b);
+                const gatedCosts = rows.map(row => columns.map(col => costs[row][col]));
+                return assignPolarTracks(gatedCosts, gateMahalanobisSq)
+                    .map(([row, col]) => [group[rows[row]], remaining[columns[col]]]);
+            }
+
+            correct(track, {center, noise}) {
+                const covariance = track.covariance;
+                const inverse = polarTrackInnovationInverse(covariance, noise);
+                const gain = polarTrackMultiply(covariance.map(row => row.slice(0, 2)), inverse);
+                const residual = center.map((value, i) => value - track.state[i]);
+                track.state = track.state.map((value, i) => value + polarTrackDot(gain[i], residual));
+                // Joseph form mirrors the Python covariance correction.
+                const correction = covariance.map((row, i) => row.map((_, j) => Number(i === j) - (gain[i][j] ?? 0)));
+                track.covariance = polarTrackAdd(
+                    polarTrackMultiply(polarTrackMultiply(correction, covariance), polarTrackTranspose(correction)),
+                    polarTrackMultiply(polarTrackMultiply(gain, noise), polarTrackTranspose(gain)));
+            }
+
+            update(clusters, timestamp, {generation = null, observed = () => true} = {}) {
+                if (!Number.isFinite(timestamp)) throw new RangeError('Expected a finite observation timestamp');
+                const measurements = clusters.map(cluster => this.measurement(cluster));
+                if (this.timestamp !== null && (generation !== this.generation || timestamp < this.timestamp)) this.reset();
+                const dt = this.timestamp === null ? 0 : timestamp - this.timestamp;
+                this.timestamp = timestamp;
+                this.generation = generation;
+                const transition = [[1, 0, dt, 0], [0, 1, 0, dt], [0, 0, 1, 0], [0, 0, 0, 1]];
+                const transpose = polarTrackTranspose(transition);
+                const accel = [[.5 * dt ** 2, 0], [0, .5 * dt ** 2], [dt, 0], [0, dt]];
+                const processNoise = polarTrackMultiply(accel, polarTrackTranspose(accel))
+                    .map(row => row.map(value => this.config.processAccelStd ** 2 * value));
+                for (const track of this.states) {
+                    track.state = transition.map(row => polarTrackDot(row, track.state));
+                    track.covariance = polarTrackAdd(
+                        polarTrackMultiply(polarTrackMultiply(transition, track.covariance), transpose), processNoise);
+                }
+                let remaining = Array.from(clusters.keys());
+                const matched = new Map();
+                for (const confirmed of [true, false]) {
+                    const group = this.states.filter(track => track.confirmed === confirmed);
+                    const matches = this.match(group, remaining, measurements);
+                    for (const [track, index] of matches) matched.set(track, index);
+                    const used = new Set(matches.map(([, index]) => index));
+                    remaining = remaining.filter(index => !used.has(index));
+                }
+                for (const track of this.states) {
+                    const index = matched.get(track);
+                    if (index !== undefined) {
+                        this.correct(track, measurements[index]);
+                        track.cluster = clusters[index];
+                        this.record(track, true);
+                    } else if (observed(polarTrackYaw(track.state[0], track.state[1]))) {
+                        this.record(track, false);
+                    }
+                }
+                this.states = this.states.filter(track => this.retain(track));
+                const velocityVar = this.config.initialVelocityStd ** 2;
+                for (const index of remaining) {
+                    const {center, noise} = measurements[index];
+                    const track = {id: this.nextId++, state: [...center, 0, 0], cluster: clusters[index],
+                        covariance: [[...noise[0], 0, 0], [...noise[1], 0, 0],
+                            [0, 0, velocityVar, 0], [0, 0, 0, velocityVar]],
+                        hits: 0, age: 0, missed: 0, confirmed: false, history: [], trail: []};
+                    this.record(track, true);
+                    this.states.push(track);
+                }
+                return this.confirmedTracks;
+            }
+        }
+
+        Object.assign(window, {extractPolarIntensityClusters, PolarIntensityTracker});
+
+        const intensityPpiTrackState = {tracker: null, source: null, signature: null, currentTracks: []};
+        Object.defineProperty(window, 'intensityPpiTrackState', {value: intensityPpiTrackState});
+
+        function resetIntensityPpiTracks() {
+            Object.assign(intensityPpiTrackState, {tracker: null, source: null, signature: null, currentTracks: []});
+        }
+
+        function intensityCellContainsYaw(cell, yaw) {
+            return normalizePpiDegrees(yaw - cell.start_deg) <= cell.end_deg - cell.start_deg + 1e-6;
+        }
+
+        function updateIntensityPpiTracks(source, cells, binSize, firstBin, thresholdDb) {
+            const state = intensityPpiTrackState;
+            if (!source || !Number.isSafeInteger(source.cursor)) {
+                resetIntensityPpiTracks();
+                return;
+            }
+            const sourceKey = JSON.stringify([source.mode, source.generation, source.windowMode, source.clock, binSize,
+                cells[0]?.spoke.range_profile.length ?? null]);
+            if (sourceKey !== state.source || source.cursor < state.signature?.cursor) {
+                resetIntensityPpiTracks();
+                state.source = sourceKey;
+                state.tracker = new PolarIntensityTracker({}, {units: binSize ? 'm' : 'bin'});
+            }
+            const previous = state.signature;
+            if (previous?.cursor === source.cursor && previous.cellCount === cells.length) return;
+            state.signature = {cursor: source.cursor, cellCount: cells.length};
+
+            // Rolling PPI rows can stay visible for a full turn. Use them for
+            // CFAR references, while only newly acquired rows can supply hits.
+            const key = source.mode === 'replay' ? 'record_index' : 'seq';
+            const fresh = cells.map(({spoke}) =>
+                spoke[key] <= source.cursor && (!previous || spoke[key] > previous.cursor));
+            if (!fresh.some(Boolean)) return;
+            const cfar = intensityPpiCfar(cells, firstBin, thresholdDb, fresh);
+            const empty = new Uint8Array(cells[0].spoke.range_profile.length);
+            const freshCfar = {...cfar, detections: cfar.detections.map((row, i) => fresh[i] ? row : empty)};
+            const clusters = extractPolarIntensityClusters(freshCfar, cells.map(cell => cell.spoke.yaw_deg),
+                {binSizeM: binSize, azimuthEdgeMask: intensityPpiCellEdges(cells)});
+            const observedCells = cells.filter((_, row) => fresh[row]);
+            state.currentTracks = state.tracker.update(clusters, source.timestamp, {
+                generation: sourceKey,
+                // A line in a different sector is neither a hit nor a miss.
+                observed: yaw => observedCells.some(cell => intensityCellContainsYaw(cell, yaw))
+            });
+        }
+
+        function intensityTrackStatus({trackThresholdDb}) {
+            return trackThresholdDb === null ? '' : ` · 强度跟踪 ${intensityPpiTrackState.currentTracks.length} 目标`;
+        }
+
         function intensityDisplayOptions() {
             const inputNumber = id => {
                 const input = document.getElementById(id);
@@ -4092,6 +4523,7 @@
                     Number.isFinite(input.valueAsNumber) ? input.valueAsNumber : Number(input.defaultValue)));
             };
             const mode = document.getElementById('ppiContrastMode').value;
+            const cfarThresholdDb = inputNumber('ppiCfarThresholdDbInput');
             return {
                 threshold: Math.max(0, Math.min(0.95,
                     Number(document.getElementById('ppiDisplayThresholdInput').value) / 100)),
@@ -4101,7 +4533,9 @@
                 fixedDb: mode === 'fixed_db' ? {floorDb: inputNumber('ppiDbFloorInput'),
                     spanDb: inputNumber('ppiDbSpanInput')} : null,
                 cfarThresholdDb: document.getElementById('ppiCfarOverlayToggle').checked
-                    ? inputNumber('ppiCfarThresholdDbInput') : null
+                    ? cfarThresholdDb : null,
+                trackThresholdDb: document.getElementById('ppiTrackOverlayToggle').checked
+                    ? cfarThresholdDb : null
             };
         }
 
@@ -4205,14 +4639,20 @@
             const now = performance.now();
             if (!changed && now - intensityPpiState.lastRenderAt < 100) return;
             intensityPpiState.lastRenderAt = now;
-            const detections = paintIntensityPpi(spokes, binSize, axisMax, blindZone, options);
+            const latest = spokes.at(-1);
+            const hostClock = Number.isFinite(latest?.host_monotonic_s);
+            const source = latest ? {mode: 'live', generation: intensityPpiState.generation,
+                cursor: latest.seq, clock: hostClock ? 'host' : 'browser',
+                timestamp: hostClock ? latest.host_monotonic_s : now / 1000} : null;
+            const detections = paintIntensityPpi(spokes, binSize, axisMax, blindZone, options, false, null, source);
             const dspStatus = intensityDspStatus(options, detections);
             status.title = dspStatus + statusTitle;
             status.textContent = dspStatus +
                 `${spokes.length} 条实测方位线 · 未采样方位留白 · ` +
                 (binSize ? `盲区 ${blindZone.toFixed(2)}m` : '无米制轴，按距离格显示') +
                 ` · 有界扇形 · ${fixedDb ? '固定 dB 窗' : adaptive ? '背景扣除' : '原始强度'}` +
-                ` · 抑制 ${Math.round(threshold * 100)}% / 亮度 ${Math.round(brightness * 100)}%`;
+                ` · 抑制 ${Math.round(threshold * 100)}% / 亮度 ${Math.round(brightness * 100)}%` +
+                intensityTrackStatus(options);
         }
 
         function intensityPpiBinWindow(binCount, binSize, axisMax, blindZone) {
@@ -4280,7 +4720,15 @@
 
         let intensityPpiCfarCache = null;
 
-        function intensityPpiCfar(cells, firstBin, thresholdDb) {
+        function intensityPpiCellEdges(cells) {
+            // Historical cell edges also encode gaps in consecutive frame evidence.
+            return cells.map((cell, index) => {
+                const nextStart = index + 1 < cells.length ? cells[index + 1].start_deg : cells[0].start_deg + 360;
+                return cell.end_deg + 1e-6 >= nextStart;
+            });
+        }
+
+        function intensityPpiCfar(cells, firstBin, thresholdDb, cutRows = null) {
             const cached = intensityPpiCfarCache;
             if (cached?.firstBin === firstBin && cached.thresholdDb === thresholdDb &&
                 cached.cells.length === cells.length && cells.every((cell, index) => {
@@ -4294,14 +4742,9 @@
                 const count = spoke.range_profile[bin];
                 return Number.isFinite(count) ? q9CountsToRelativeDb(count) : NaN;
             }));
-            // Use the same angular support as the painted cells. In historical
-            // replay this also cuts links where consecutive frame evidence is absent.
-            const azimuthEdgeMask = cells.map((cell, index) => {
-                const nextStart = index + 1 < cells.length ? cells[index + 1].start_deg : cells[0].start_deg + 360;
-                return cell.end_deg + 1e-6 >= nextStart;
-            });
-            const result = computePolarOsCfar(grid, {minRangeBin: firstBin, thresholdDb}, {azimuthEdgeMask});
-            intensityPpiCfarCache = {cells, firstBin, thresholdDb, result};
+            const azimuthEdgeMask = intensityPpiCellEdges(cells);
+            const result = computePolarOsCfar(grid, {minRangeBin: firstBin, thresholdDb}, {azimuthEdgeMask, cutRows});
+            if (cutRows === null) intensityPpiCfarCache = {cells, firstBin, thresholdDb, result};
             return result;
         }
 
@@ -4394,7 +4837,64 @@
             return detectionCount;
         }
 
-        function paintIntensityPpi(spokes, binSize, axisMax, blindZone, options, historical = false, cells = null) {
+        function paintIntensityTrackOverlay(cells, binSize, axisMax) {
+            const tracks = intensityPpiTrackState.currentTracks;
+            if (!tracks.length || !cells.length || !(axisMax > 0)) return;
+            const cx = canvas.width / 2, cy = canvas.height / 2;
+            const radius = Math.min(canvas.width, canvas.height) * .46;
+            const scale = radius / axisMax, binWidth = binSize ?? 1;
+            const angle = yaw => (yawToPpiBearing(yaw) - 90) * Math.PI / 180;
+            const point = (range, yaw) => [cx + range * scale * Math.cos(angle(yaw)),
+                cy + range * scale * Math.sin(angle(yaw))];
+
+            ctx.save();
+            // Bound boxes and trail chords to the same measured sectors as ImageData.
+            ctx.beginPath();
+            for (const cell of cells) {
+                const start = angle(cell.end_deg);
+                const span = (cell.end_deg - cell.start_deg) * Math.PI / 180;
+                ctx.moveTo(cx, cy);
+                ctx.arc(cx, cy, radius, start, start + span);
+                ctx.closePath();
+            }
+            ctx.clip();
+            ctx.lineWidth = 1.5;
+            for (const track of tracks) {
+                const start = angle(track.azimuth_start_deg + track.azimuth_span_deg);
+                const end = start + track.azimuth_span_deg * Math.PI / 180;
+                const inner = Math.max(0, (track.range_min_bin - .5) * binWidth * scale);
+                const outer = (track.range_max_bin + .5) * binWidth * scale;
+                ctx.setLineDash(track.missed ? [4, 3] : []);
+                ctx.strokeStyle = '#65ddff';
+                ctx.beginPath();
+                ctx.arc(cx, cy, outer, start, end);
+                ctx.arc(cx, cy, inner, end, start, true);
+                ctx.closePath();
+                ctx.stroke();
+                if (track.trail.length > 1) {
+                    ctx.strokeStyle = 'rgba(101, 221, 255, .75)';
+                    ctx.beginPath();
+                    track.trail.forEach(([x, y], i) => {
+                        const [px, py] = point(Math.hypot(x, y), polarTrackYaw(x, y));
+                        if (i) ctx.lineTo(px, py);
+                        else ctx.moveTo(px, py);
+                    });
+                    ctx.stroke();
+                }
+                if (track.range_val <= axisMax && cells.some(cell => intensityCellContainsYaw(cell, track.azimuth_deg))) {
+                    const [px, py] = point(track.range_val, track.azimuth_deg);
+                    const range = track.range_val.toFixed(1) + (binSize ? 'm' : ' bin');
+                    ctx.font = '12px Arial';
+                    ctx.textAlign = 'center';
+                    ctx.fillStyle = '#b9efff';
+                    ctx.fillText(`#${track.track_id} · ${range} · SCR ${track.peak_scr_db.toFixed(1)} dB`, px, py - 7);
+                }
+            }
+            ctx.restore();
+        }
+
+        function paintIntensityPpi(spokes, binSize, axisMax, blindZone, options, historical = false,
+                                   cells = null, trackingSource = null) {
             const started = performance.now();
             drawGrid360(axisMax, binSize ? 'm' : 'bin', historical
                 ? '历史 TLV2 · 未采样方位留白' : 'TLV2 强度 PPI · 未采样方位留白', true,
@@ -4433,6 +4933,7 @@
                 ctx.restore();
             };
             let detections = 0;
+            if (options.trackThresholdDb != null && !cells) cells = buildIntensityPpiCells(spokes, historical);
             if (spokes.length && radiusPx > 0) {
                 const binWindow = intensityPpiBinWindow(spokes[0].range_profile.length, binSize, axisMax, blindZone);
                 const {firstBin, maxBin, step} = binWindow;
@@ -4445,6 +4946,15 @@
                             binWindow, scale, contrast, options);
                     }
                 }
+            }
+            if (options.trackThresholdDb != null) {
+                // Fixed-zero replay can display the rest of the recorded turn.
+                // Future rows are excluded even from tracking's CFAR training.
+                const trackingCells = historical && spokes.some(s => s.record_index > trackingSource?.cursor)
+                    ? buildIntensityPpiCells(spokes.filter(s => s.record_index <= trackingSource.cursor), true) : cells;
+                const firstBin = binSize ? Math.max(1, Math.ceil(blindZone / binSize)) : 1;
+                updateIntensityPpiTracks(trackingSource, trackingCells, binSize, firstBin, options.trackThresholdDb);
+                paintIntensityTrackOverlay(cells, binSize, axisMax);
             }
             paintBlindZone();
             intensityPpiLastRenderMs = performance.now() - started;
@@ -5119,7 +5629,12 @@
             }
             const cells = reuse ? historicalGapView.cells : buildIntensityPpiCells(spokes, true);
             const options = intensityDisplayOptions();
-            const detections = paintIntensityPpi(spokes, binSize, axisMax, 0, options, true, cells);
+            const trackingClock = Number.isFinite(frame?.host_monotonic_s) ? 'host_monotonic_s'
+                : Number.isFinite(frame?.host_time_s) ? 'host_time_s' : 'record_index';
+            const source = data ? {mode: 'replay', generation: replayState.captureId,
+                windowMode: requestedWindow, cursor: frame.record_index, clock: trackingClock,
+                timestamp: frame[trackingClock]} : null;
+            const detections = paintIntensityPpi(spokes, binSize, axisMax, 0, options, true, cells, source);
             const windowInfo = data?.window;
             const windowLabel = windowInfo?.mode === 'fixed_zero'
                 ? `固定零位圈 · ${windowInfo.complete ? '完整圈' : '残圈／边界未证实'}` : '滚动最近 360°';
@@ -5146,7 +5661,7 @@
             const dspStatus = intensityDspStatus(options, detections);
             status.textContent = dspStatus + (frame
                 ? `历史 TLV2 · ${spokes.length} 条有效线 · ${binSize ? '归档 CFG 理论距离（m）' : '无米制轴，按距离格显示'} · 当前帧：${reasons[data?.selected_status] || '未获得历史强度数据'}${refusal}`
-                : '历史 TLV2 · 等待采集帧');
+                : '历史 TLV2 · 等待采集帧') + intensityTrackStatus(options);
             status.title = dspStatus + '仅使用录制的原始包和方位证据；当前 CFG 不参与换算。';
             const gap = Number.isFinite(data?.max_internal_gap_deg)
                 ? `${data.max_internal_gap_deg.toFixed(2)}°（端点帧 ${data.gap_frames.join('→')}）` : '未判定';
@@ -5622,6 +6137,10 @@
             control.addEventListener('change', redrawActiveIntensityView);
             if (control.type === 'number') control.addEventListener('input', redrawActiveIntensityView);
         });
+        document.getElementById('ppiTrackOverlayToggle').addEventListener('change', () => {
+            resetIntensityPpiTracks();
+            redrawActiveIntensityView();
+        });
 
         document.getElementById('lineMinLengthInput').addEventListener('input', (e) => {
             const next = Number(e.target.value);
@@ -5990,13 +6509,17 @@
 
         function enterReplayMode() {
             if (calibrationSnapshot) releaseCalibrationSnapshot();
-            if (!replayState.active) clearReplayVisualState();
+            if (!replayState.active) {
+                resetIntensityPpiTracks();
+                clearReplayVisualState();
+            }
             replayState.active = true;
             document.getElementById('replayLiveBtn').style.backgroundColor = 'rgba(185, 156, 255, 0.22)';
         }
 
         function exitReplayMode() {
             stopReplay();
+            resetIntensityPpiTracks();
             replayState.active = false;
             replayState.pendingRequestId = null;
             replayState.seekPosition = null;
@@ -6395,6 +6918,7 @@
             ws.onclose = () => {
                 intensityPpiState.generation = null;
                 intensityPpiState.spokes = [];
+                resetIntensityPpiTracks();
                 if (document.getElementById('ppiViewSelect').value === 'intensity') {
                     renderIntensityPpiFrame({range_profile: []}, true);
                 }
@@ -6542,6 +7066,7 @@
         });
 
         document.getElementById('ppiViewSelect').addEventListener('change', () => {
+            resetIntensityPpiTracks();
             if (replayState.active) {
                 const frame = replayState.displayedFrame;
                 if (document.getElementById('ppiViewSelect').value === 'intensity') {
@@ -6570,8 +7095,7 @@
         function redrawPpiDisplay() {
             ctx.clearRect(0, 0, canvas.width, canvas.height); // 不保留旧方位或旧缩放下的余辉。
             if (document.getElementById('ppiViewSelect').value === 'intensity') {
-                if (replayState.active) renderHistoricalIntensityPpi(replayState.displayedFrame);
-                else renderIntensityPpiFrame(latestCalibrationRadarFrame || {}, true, false);
+                redrawIntensityView();
             } else {
                 paintPointPpi(lastPointPpiLayers, lastPointPpiLayers ? lastPointPpiReference : PPI_SENSOR_REFERENCE);
             }

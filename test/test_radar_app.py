@@ -1492,6 +1492,223 @@ class RadarAppTests(unittest.TestCase):
         self.assertIn('检出 1', result['status'])
         self.assertTrue(result['unchanged'], result)
 
+    def test_polar_intensity_tracker_matches_python_clusters_and_lifecycle(self):
+        import numpy as np
+        from polar_intensity_dsp import OsCfarResult
+
+        angles = [0, 2, 4, 90, 92, 358]
+        edges = [True, True, False, True, False, True]
+        frames = []
+        for t in range(9):
+            margin = np.full((len(angles), 40), -10.0)
+            if t < 4:
+                margin[5, 20 + t] = 10
+                margin[0, 20 + t] = 15
+                margin[3, 30 - t] = 12
+            frames.append(dict(noiseFloorDb=np.full_like(margin, 35).tolist(),
+                thresholdDbMap=np.full_like(margin, 45).tolist(),
+                marginDb=margin.tolist(), detections=(margin > 0).tolist()))
+        with sync_playwright() as playwright:
+            browser = self._new_browser(playwright)
+            page = browser.new_page()
+            page.goto((Path(__file__).resolve().parents[1] / 'radar_app.html').as_uri())
+            actual = page.evaluate("""({angles, edges, frames}) => {
+                const tracker = new window.PolarIntensityTracker();
+                return frames.map((frame, i) => {
+                    const clusters = window.extractPolarIntensityClusters(frame, angles,
+                        {binSizeM: .5, azimuthEdgeMask: edges});
+                    return {clusters, tracks: tracker.update(clusters, i), all: tracker.tracks};
+                });
+            }""", dict(angles=angles, edges=edges, frames=frames))
+            browser.close()
+
+        from polar_target_tracker import PolarTargetTracker, extract_polar_clusters
+        tracker = PolarTargetTracker()
+        for t, (frame, result) in enumerate(zip(frames, actual)):
+            margin = np.array(frame['marginDb'])
+            cfar = OsCfarResult(np.array(frame['noiseFloorDb']), np.array(frame['thresholdDbMap']),
+                                margin, margin > 0, np.zeros_like(margin))
+            clusters = extract_polar_clusters(cfar, angles, bin_size_m=.5, azimuth_edge_mask=edges)
+            if t < 4:
+                self.assertEqual([item.cell_count for item in clusters], [2, 1])
+            tracks = tracker.update(clusters, t)
+            for key, expected in [('clusters', clusters), ('tracks', tracks), ('all', tracker.tracks)]:
+                self.assertEqual(len(result[key]), len(expected), (key, t))
+                for js, py in zip(result[key], expected):
+                    self.assertEqual(js.keys(), py.to_dict().keys())
+                    for field, value in py.to_dict().items():
+                        if field == 'trail':
+                            self.assertTrue(np.allclose(js[field], value, rtol=0, atol=1e-9), (t, field))
+                        elif isinstance(value, float):
+                            self.assertAlmostEqual(js[field], value, places=9, msg=(t, field))
+                        else:
+                            self.assertEqual(js[field], list(value) if isinstance(value, tuple) else value)
+
+    def test_live_intensity_tracking_draws_and_steps_only_on_new_observations(self):
+        with sync_playwright() as playwright:
+            browser = self._new_browser(playwright)
+            page = browser.new_page(viewport={'width': 1440, 'height': 900})
+            page.goto((Path(__file__).resolve().parents[1] / 'radar_app.html').as_uri())
+            result = page.evaluate("""() => {
+                const control = id => document.getElementById(id);
+                const toggle = control('ppiTrackOverlayToggle');
+                if (!toggle) return {missing: true};
+                const hidden = getComputedStyle(toggle.closest('.ppi-dsp-row')).display === 'none';
+                const disabled = !toggle.checked;
+                const set = (id, value, event = 'change') => {
+                    control(id).value = value;
+                    control(id).dispatchEvent(new Event(event));
+                };
+                set('ppiViewSelect', 'intensity');
+                set('ppiDisplayRangeSelect', '15');
+                toggle.click();
+                const calls = [];
+                for (const name of ['arc', 'stroke', 'lineTo', 'fillText']) {
+                    const orig = ctx[name].bind(ctx);
+                    ctx[name] = (...args) => {
+                        calls.push([name, ...args, ctx.strokeStyle]);
+                        return orig(...args);
+                    };
+                }
+                const stamp = (generation, offset, includeTarget) => {
+                    const spokes = Array.from({length:21}, (_, i) => {
+                        const raw = Array(64).fill(3400);
+                        if (i === 10 && includeTarget) raw[28] = 5500;
+                        return {seq:offset + i + 1, yaw_deg:i * 2, host_monotonic_s:offset / 21 + i / 100,
+                            range_profile:Object.freeze(raw), range_profile_bin_size_m:.25};
+                    });
+                    const raw = spokes[10].range_profile;
+                    const frame = {frame_num:offset, points:[], range_profile:raw, range_profile_bin_size_m:.25,
+                        gimbal_scan:{enabled:true, mode:'qd4310', intensity_ppi:{generation,
+                            oldest_seq:offset + 1, latest_seq:offset + 21, spokes}}};
+                    renderRadarFrame(frame);
+                    return {frame, raw};
+                };
+                const state = window.intensityPpiTrackState;
+                stamp('one', 0, true);
+                // Two new lines far from the target leave its old bright row in the PPI.
+                for (const seq of [22, 23]) {
+                    renderRadarFrame({frame_num:seq, gimbal_scan:{intensity_ppi:{generation:'one',
+                        oldest_seq:1, latest_seq:seq, spokes:[{seq, yaw_deg:80 + seq * 2,
+                            host_monotonic_s:.3 + seq / 100, range_profile:Array(64).fill(3400),
+                            range_profile_bin_size_m:.25}]}}});
+                }
+                const afterUnobserved = state.tracker.tracks.map(track => [track.hits, track.missed]);
+                stamp('one', 23, true);
+                const tentative = state.currentTracks.length;
+                const {frame, raw} = stamp('one', 44, true);
+                const label = () => calls.findLast(call => call[0] === 'fillText' &&
+                    /^#1 .*7[.]0m.*SCR/.test(call[1]));
+                const firstLabel = label();
+                const drawCalls = calls.slice(calls.findLastIndex(call => call[0] === 'fillText' &&
+                    call[1].startsWith('TLV2')));
+                const before = JSON.stringify(state.currentTracks);
+                const chart = rangeProfileCanvas.toDataURL();
+                calls.length = 0;
+                setPpiRotation(90);
+                const rotated = label();
+                set('ppiDisplayRangeSelect', '30');
+                const zoomed = label();
+                set('ppiDisplayThresholdInput', 19, 'input');
+                set('ppiDisplayBrightnessInput', 80, 'input');
+                set('ppiContrastMode', 'fixed_db');
+                set('ppiDbFloorInput', 45, 'input');
+                set('ppiCfarThresholdDbInput', 29, 'input');
+                const status = control('intensityPpiStatus').textContent;
+                const unchanged = lastRangeProfile === raw && raw[28] === 5500 &&
+                    intensityPpiState.spokes[10].range_profile === raw &&
+                    rangeProfileCanvas.toDataURL() === chart;
+                renderRadarFrame(frame);
+                const stable = before === JSON.stringify(state.currentTracks);
+                stamp('two', 65, false);
+                return {hidden, disabled, tentative, before:JSON.parse(before), status, stable, unchanged,
+                    firstLabel, rotated, zoomed, cx:canvas.width / 2, afterUnobserved,
+                    boxArcs:drawCalls.filter(call => call[0] === 'arc' && call.at(-1) === '#65ddff').length,
+                    trailLines:drawCalls.filter(call => call[0] === 'lineTo' && call.at(-1).startsWith('rgba(101, 221, 255')).length,
+                    reset:state.currentTracks.length, resetStatus:control('intensityPpiStatus').textContent};
+            }""")
+            browser.close()
+        self.assertFalse(result.get('missing'), 'P2.3 tracking toggle is missing')
+        for field in ('hidden', 'disabled', 'stable', 'unchanged'):
+            self.assertTrue(result[field], result)
+        self.assertEqual(result['afterUnobserved'], [[1, 0]])
+        self.assertEqual(result['tentative'], 0)
+        self.assertEqual(len(result['before']), 1)
+        self.assertEqual(result['before'][0]['hits'], 3)
+        self.assertEqual(len(result['before'][0]['trail']), 3)
+        self.assertIn('强度跟踪 1 目标', result['status'])
+        self.assertEqual(result['boxArcs'], 2)
+        self.assertEqual(result['trailLines'], 2)
+        self.assertLess(result['firstLabel'][2], result['cx'])
+        self.assertGreater(result['rotated'][2], result['zoomed'][2])
+        self.assertGreater(result['zoomed'][2], result['cx'])
+        self.assertEqual(result['reset'], 0)
+        self.assertIn('强度跟踪 0 目标', result['resetStatus'])
+
+    def test_historical_intensity_tracking_uses_causal_bin_data_and_resets_on_seek(self):
+        with sync_playwright() as playwright:
+            browser = self._new_browser(playwright)
+            page = browser.new_page()
+            page.goto((Path(__file__).resolve().parents[1] / 'radar_app.html').as_uri())
+            page.select_option('#ppiViewSelect', 'intensity')
+            page.locator('#ppiTrackOverlayToggle').check()
+            result = page.evaluate("""() => {
+                const binProfile = (peak = false) => {
+                    const bins = Array(64).fill(3400);
+                    if (peak) bins[28] = 5500;
+                    return btoa(bins.map(value => String.fromCharCode(value & 255, value >> 8)).join(''));
+                };
+                const background = binProfile(), echo = binProfile(true);
+                const draw = (record_index, mode) => {
+                    document.getElementById('historicalPpiWindow').value = mode;
+                    const spokes = Array.from({length:21}, (_, i) => ({
+                        yaw_deg:i * 2, record_index:record_index - 20 + i, frame_num:record_index + i,
+                        profile_u16le:i === 10 ? echo : background}));
+                    if (mode === 'fixed_zero') {
+                        // A strong target in the future half of the archived fixed turn.
+                        for (let i = 0; i < 21; i++) spokes.push({yaw_deg:100 + i * 2,
+                            record_index:record_index + 1 + i, frame_num:record_index + 21 + i,
+                            profile_u16le:i === 10 ? echo : background});
+                    }
+                    const frame = {record_index, frame_num:record_index, host_monotonic_s:record_index * .1,
+                        historical_intensity:{spokes, selected_status:'registered', selected_profile_u16le:echo,
+                            window:{mode, start_record_index:record_index - 20, end_record_index:record_index}}};
+                    replayState.displayedFrame = frame;
+                    renderHistoricalIntensityPpi(frame);
+                };
+                replayState.active = true;
+                replayState.captureId = 'fixture';
+                const labels = [];
+                const fill = ctx.fillText.bind(ctx);
+                ctx.fillText = (text, ...args) => { labels.push(text); fill(text, ...args); };
+                const state = window.intensityPpiTrackState;
+                for (const index of [20, 41, 62]) draw(index, 'rolling');
+                const confirmed = state.currentTracks;
+                const labelsBeforeSeek = labels.filter(text => text.startsWith('#1'));
+                const profile = lastRangeProfile;
+                redrawPpiDisplay();
+                const cached = confirmed === state.currentTracks && profile === lastRangeProfile;
+                draw(20, 'rolling');
+                const rewind = state.currentTracks.length;
+                for (const index of [20, 41, 62]) draw(index, 'fixed_zero');
+                const fixed = state.currentTracks;
+                replayState.captureId = 'other';
+                draw(62, 'fixed_zero');
+                return {confirmed, labelsBeforeSeek, cached, rewind, fixed, newCapture:state.currentTracks.length};
+            }""")
+            browser.close()
+        self.assertTrue(result['cached'], result)
+        self.assertEqual(result['rewind'], 0)
+        self.assertEqual(result['newCapture'], 0)
+        self.assertEqual(len(result['fixed']), 1)
+        self.assertEqual(len(result['confirmed']), 1)
+        track = result['confirmed'][0]
+        self.assertEqual(track['units'], 'bin')
+        self.assertEqual(track['hits'], 3)
+        self.assertIsNone(track['range_m'])
+        self.assertIsNone(track['area_m2'])
+        self.assertTrue(any('28.0 bin' in label for label in result['labelsBeforeSeek']))
+
     def test_live_intensity_ppi_keeps_measured_spokes_and_clears_on_reset(self):
         page_url = (Path(__file__).resolve().parents[1] / "radar_app.html").as_uri()
         with sync_playwright() as playwright:
