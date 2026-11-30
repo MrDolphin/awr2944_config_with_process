@@ -35,13 +35,11 @@
     2. 发布串口帧前校验包头、TLV 头和载荷边界以及 TLV1/2/7 的元素宽度，兼容 TI 填充。坏包增加 `malformed_packets` 计数并跳过 8 字节帧头魔数，继续寻找有效帧。模拟串口验证了丢弃 `#38314` 后恢复 `#38315`。
   - **离线验收**：串口、CFG 控制和健康状态测试及审计、回放和配置相关浏览器回归共 44 项通过。全量回归使用测试进程内的 Windows 版本查询回退，共 465 项，463 项通过，2 项因 Windows 缺少符号链接权限跳过。
 
-- [ ] **P1.3 预设 CFG 固化 + 表单联动修复 + 实时物理参数计算器**
-  - **目标文件**：新增 `cfg_physics.py`、更新 `radar_app.html`（第 6253–6311 行等）、`Config/` 预设文件、新增 `test/test_cfg_physics.py` 及更新 `test/test_radar_app.py`
-  - **实施内容**：
-    1. 实现纯计算模块 `cfg_physics.py`（及前端同口径计算），根据 CFG 参数实时计算有效扫频带宽、理论距离格宽/分辨率 `ΔR`、512 格理论量程 `R_max`、`HPF1/2` 对应截止距离、chirp 占空比、零多普勒速度半宽、预估 UART 带宽占用率；占空比 > 50% 或预估 UART 占用 > 80% 时标红提示并默认阻断下发（提供显式确认覆盖开关）。
-    2. 修复 `radar_app.html` 中 `syncFormToCfg()`：修改 `f_samples` 时同步更新 `frameCfg` 第 5 参数 `adcSamples`，多 TX 开关变更时同步/校验 `chirpCfg` 一致性。
-    3. 在 `Config/` 固化 3 套标明“理论候选，待实机核验”的预设（近距靠泊 0–40 m、近中距精细 ~100 m `slope=18`、中远距避障 ~250 m `slope=7.5`），并通过单元测试校验全部预设无超限冲突。
-  - **验收命令**：`.venv\Scripts\python.exe -B -m unittest discover -s test -p test_cfg_physics.py -v` 与 `test_radar_app.py`。
+- [x] **P1.3 预设 CFG 固化 + 表单联动修复 + 实时物理参数计算器与下发护栏**（`8190e89`）
+  - `cfg_physics.py` 与网页使用同一套理论计算口径。占空比超过 50%、UART 预估占用超过 80%、ADC 采样超出斜坡、两处采样点不一致，以及有效 chirp 缺项或 TX 位超出掩码，均会在网页标红并默认阻断下发。核对问题后可显式启用覆盖，再执行确认。
+  - 表单修改 ADC 采样点时同步更新 `profileCfg` 和 `frameCfg`。表单切换 TX 数时重建 TDM chirp 并更新帧索引，原始编辑器可继续保留手写同发配置。
+  - 三套预设均通过理论护栏。靠泊、精细、避障预设的 512 格末格分别为 37.40 m、103.89 m、249.34 m，占空比分别为 21.44%、18.88%、18.88%。UART 以每帧 32 点估算均为 56.32%，模型涵盖帧头、距离剖面、stats 和点云。
+  - 离线验收共 104 项通过。`test_cfg_physics.py` 6 项，`test_offline_range_axis.py` 13 项，`test_radar_control.py` 6 项，`test_radar_app.py` 79 项。预设的板端运行和现场探测距离仍待实机核验。
 
 - [ ] **P1.4 接入 O05 格点轮询 + `rf_latency_s` / `device_time_cpu_cycles` 时基 + CW/CCW 延迟拟合 CLI**
   - **目标文件**：`radar_server.py`（第 418–458 行）、`scan_registration.py`、`live_scan.py`、新增 `tools/calibrate_scan_latency.py`、相关单元测试
