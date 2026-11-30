@@ -28,12 +28,12 @@
     - `.venv\Scripts\python.exe -B -m unittest discover -s test -p test_radar_replay.py -v`
     - `.venv\Scripts\python.exe -B -m unittest discover -s test -p test_radar_app.py -v`
 
-- [ ] **P1.2 串口坏包严检与 CFG 下发 `Error` 阻断**
-  - **目标文件**：`radar_server.py`（第 1201–1221 行、第 1292–1334 行）、`radar_health.py`、新增或扩展单元测试（如 `test/test_radar_server_parsing.py`）
+- [x] **P1.2 串口坏包严检与 CFG 下发 `Error` 阻断**（`d46f8b0`）
+  - **目标文件**：`radar_server.py`、`radar_control.py`、`radar_health.py`、`radar_app.html` 及对应测试
   - **实施内容**：
-    1. 从 `send_config_to_radar()` 提炼纯可测的 CLI 响应校验辅助函数：任一命令回复包含 `Error` 或触发连续静默超时立即判定失败并返回 `False` 及失败行原文，严禁覆盖更新 `runtime_state["active_config"]`。
-    2. 从 `radar_serial_thread()` 提炼纯可测的 TLV 帧解包与边界校验函数：逐个核对 `n_tlvs` 长度之和及单 TLV 载荷边界是否严格落入 `p_len - 40` 内；坏包/截断包记录到 `radar_health` 异常计数并丢弃，严禁送入 `LiveScanAssembler` 或录制有效帧。
-  - **验收命令**：运行新增服务端解析/CLI 校验单测及 `test_radar_health*.py`、`test_radar_replay.py`、`test_audit_scan_capture.py`。
+    1. 逐条校验 CFG 的 CLI 回显。收到 `Error` 或连续 5 条命令无响应时停止下发、关闭配置串口，并将失败行和原因送到网页。服务端保留上次成功的 `active_config`。
+    2. 发布串口帧前校验包头、TLV 头和载荷边界以及 TLV1/2/7 的元素宽度，兼容 TI 填充。坏包增加 `malformed_packets` 计数并跳过 8 字节帧头魔数，继续寻找有效帧。模拟串口验证了丢弃 `#38314` 后恢复 `#38315`。
+  - **离线验收**：串口、CFG 控制和健康状态测试及审计、回放和配置相关浏览器回归共 44 项通过。全量回归使用测试进程内的 Windows 版本查询回退，共 465 项，463 项通过，2 项因 Windows 缺少符号链接权限跳过。
 
 - [ ] **P1.3 预设 CFG 固化 + 表单联动修复 + 实时物理参数计算器**
   - **目标文件**：新增 `cfg_physics.py`、更新 `radar_app.html`（第 6253–6311 行等）、`Config/` 预设文件、新增 `test/test_cfg_physics.py` 及更新 `test/test_radar_app.py`
