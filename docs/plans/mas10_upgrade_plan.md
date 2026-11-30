@@ -51,10 +51,11 @@
 
 ## 3. Phase 2：极坐标高速渲染与 2D 成像/检测/航迹闭环（纯软件）
 
-- [ ] **P2.1 极坐标 LUT `ImageData` 渲染器 + 紧凑增量传输**
-  - **目标文件**：`radar_app.html`（第 3940–4025 行及 WS 发送/接收）、`radar_server.py`（第 1587–1648 行）、`live_scan.py`、`test/test_radar_app.py`
-  - **实施内容**：将 `paintIntensityPpi()` 从逐格 `Path2D.arc()` 绘制替换为预计算极坐标查表直接写入 `ImageData`，严格保留“未采样方位留白”、盲区掩膜、画面旋转及点击命中检查；将 `intensity_ppi` 增量推流升级为紧凑二进制或紧凑 Typed 编码（保持现有 JSON 结构兼容及测试通过）。
-  - **验收命令**：`test_radar_app.py` 全部浏览器回归（含旋转、范围切换、历史回放与缺口点击）及服务端流式测试。
+- [x] **P2.1 极坐标 LUT `ImageData` 渲染器 + 紧凑增量传输**（`95977d2`）
+  - 强度 PPI 缓存与画布尺寸对应的像素查表。旋转更新屏幕方位到显示单元的映射，复用像素几何。离屏图层在未采样方位保持透明，保留盲区、实测方位刻度、距离组内的单格峰值和历史缺口点击。
+  - WebSocket 的 `intensity_ppi` 增量使用 `u16le_b64_v1`，保留每条方位线的元数据。网页接受紧凑和传统数组两种格式，服务端默认接口继续返回传统数组。单条 512 格合成剖面的增量 JSON 从 4,063 字节降至 1,881 字节，减少 53.7%，解码逐格一致。
+  - 使用 `.venv\Scripts\python.exe -B -m unittest discover -s test -p <测试文件> -v` 完成五组离线回归，共 187 项通过。配准 39 项（`test_live_scan.py`），服务端串口和推流 18 项（`test_radar_server_serial.py`），电机协议与服务模式 38 项（`test_qd4310_motor.py`），回放 11 项（`test_radar_replay.py`），网页全量 81 项（`test_radar_app.py`）。
+  - 本机无头 Chrome 使用 1024 × 512 像素画布和 1024 条方位线 × 512 格合成输入。首次绘制 19.6 ms，之后 20 次旋转重绘中位数 4.7 ms、最大 8.0 ms，像素查表总共构建 1 次。全部验收使用离线夹具。
 
 - [ ] **P2.2 固定 dB 动态范围窗 + 2D 极坐标 OS-CFAR 红绿叠加 + 跨圈平滑 + 实验性方位锐化**
   - **目标文件**：新增 `polar_intensity_dsp.py`、更新 `radar_app.html`、新增 `test/test_polar_intensity_dsp.py`
