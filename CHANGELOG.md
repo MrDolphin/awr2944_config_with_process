@@ -1,0 +1,49 @@
+# Changelog
+
+本文件记录 `codex/radar-camera-web-fusion` 分支上的主要版本里程碑与验证边界。格式参考 [Keep a Changelog](https://keepachangelog.com/)。
+
+## [Unreleased]
+
+后续规划（待依次开展与验证）：
+
+- **Phase 1（200 Hz / 404 线可靠性补丁与波形护栏）**：提升 `max_profile_spokes` 容量上限；修复 CFG CLI 下发 `Error` 静默返回成功与串口坏包放行问题；固化近距/中距预设并增加前端波形参数计算与过载预警；接入 `next_status_poll()` 绝对时钟格点轮询与 `rf_latency_s` 标定接口。
+- **Phase 2（极坐标高速渲染与 2D 检测跟踪）**：以极坐标 LUT `ImageData` 替代 `Path2D.arc()` 重绘；增量流二进制化；引入固定 dB 动态窗、极坐标 OS-CFAR 检测叠加与跨圈平滑，并接入连续航迹跟踪。
+- **Phase 3（结构光学辅助）**：参数化生成 77 GHz PTFE 柱面透镜 `.STEP` 与可调焦 3D 打印卡座 `.STL`。
+- **Phase 4（板端固件与 J9 主链）**：AWR2944P 板端改输出 1D Range FFT / 跨多普勒最大投影并通过 J9 千兆网 `RPF1` 协议输出，配合 IMU/GNSS 航向补偿与相机融合。
+
+## [0.2.0-o01-o08-offline] - 2026-11-30
+
+### Added
+
+- **O01 只读采集基线审计**：新增 [tools/audit_scan_capture.py](tools/audit_scan_capture.py)、[test/test_audit_scan_capture.py](test/test_audit_scan_capture.py)、[docs/validation/o01_scan_capture_baseline.md](docs/validation/o01_scan_capture_baseline.md) 与 [docs/validation/capture_20261119_153129_clear_diagnosis.md](docs/validation/capture_20261119_153129_clear_diagnosis.md)，固化 11 月 9 日与 11 月 19 日原始采集包的包头/载荷边界核验与异常偏移定位。
+- **O04 显示对照与成对预检**：新增 [tools/compare_tlv2_background.py](tools/compare_tlv2_background.py)、[tools/compare_tlv2_background.js](tools/compare_tlv2_background.js)、[tools/preflight_tlv2_pair.py](tools/preflight_tlv2_pair.py) 及对应单元测试与文档 [docs/validation/o04_tlv2_background_comparison.md](docs/validation/o04_tlv2_background_comparison.md)。
+- **O05 编码器轮询调度与仿真**：新增 [tools/simulate_encoder_polling.py](tools/simulate_encoder_polling.py)、[test/test_encoder_poll_simulation.py](test/test_encoder_poll_simulation.py) 与 [docs/validation/o05_encoder_poll_simulation.md](docs/validation/o05_encoder_poll_simulation.md)，覆盖 30/60/90/120 rpm 与 USB 顺畅/抖动/掉线 24 组条件仿真。
+- **O06 CFG 解析与距离轴工具**：新增 [docs/AWR2944P_当前CFG参数与理论性能解析_2026-11-03.md](docs/AWR2944P_当前CFG参数与理论性能解析_2026-11-03.md)、[tools/build_cfg_report_docx.js](tools/build_cfg_report_docx.js) 与 [docs/validation/o06_cfg_and_ppi_range.md](docs/validation/o06_cfg_and_ppi_range.md)。
+- **O07 主机剖面协议 `RPF1`**：新增 [profile_stream.py](profile_stream.py)、[tools/benchmark_profile_stream.py](tools/benchmark_profile_stream.py)、[test/test_profile_stream.py](test/test_profile_stream.py) 与 [docs/validation/o07_host_profile_stream.md](docs/validation/o07_host_profile_stream.md)，支持小端定长批次封包、CRC32 校验与 100/800 条/s 本机回环压测。
+- **O08 雷达与相机离线回放及验收索引**：新增 [tools/fusion/radar_camera_replay.py](tools/fusion/radar_camera_replay.py)、[tools/fusion/radar_camera_replay.html](tools/fusion/radar_camera_replay.html)、[test/test_radar_camera_replay.py](test/test_radar_camera_replay.py)、[docs/validation/o08_radar_camera_replay.md](docs/validation/o08_radar_camera_replay.md) 与总验收索引 [docs/validation/mas10_offline_checklist_audit.md](docs/validation/mas10_offline_checklist_audit.md)。
+- **硬件雷达罩参数化脚本**：新增 [hardware/radome/generate_radome.py](hardware/radome/generate_radome.py) 与几何验证报告 [hardware/radome/geometry_report.json](hardware/radome/geometry_report.json)（`.stl` 与预览 `.png` 不入库）。
+- **版本与多工作树治理文档**：新增 [docs/BRANCH_BASELINE.md](docs/BRANCH_BASELINE.md) 与本文件。
+
+### Changed
+
+- **O02/O03 历史 TLV2 回放与缺口定位**：更新 [radar_replay.py](radar_replay.py)、[radar_app.html](radar_app.html)、[radar_server.py](radar_server.py)、[tools/register_scan_capture.py](tools/register_scan_capture.py)、[tools/replay_scan_timebases.py](tools/replay_scan_timebases.py) 及 [test/test_radar_replay.py](test/test_radar_replay.py)、[test/test_radar_app.py](test/test_radar_app.py)，实现原始 TLV2 强度历史回放、滚动最近 360° 与固定零位分圈切换、PPI 暗区与最大角间隔点击溯源（[docs/validation/o02_historical_tlv2_replay.md](docs/validation/o02_historical_tlv2_replay.md)、[docs/validation/o03_historical_ppi_gap_evidence.md](docs/validation/o03_historical_ppi_gap_evidence.md)）。
+- **编码器格点决策与距离轴核验**：在 [qd4310_motor.py](qd4310_motor.py) 提炼纯函数 `next_status_poll()`（在线默认轮询节奏暂未切换），扩展 [tools/offline_range_axis.py](tools/offline_range_axis.py) 与 [test/test_offline_range_axis.py](test/test_offline_range_axis.py)。
+- **仓库忽略规则与分支清理**：更新 [.gitignore](.gitignore) 以排除实录数据（`docs/linux/`、`记录/`）、可复现离线验证产物（`docs/validation/artifacts/`、`docs/*.docx`）及硬件二进制模型/图片；删除 5 个与同名基线 SHA 完全一致的本地 `*.sync-conflict-20261026-*` 冗余分支。
+
+### Verification
+
+- **全量单元测试**（提交前在同一份工作树代码运行）：
+  - 命令：`.venv\Scripts\python.exe -B -m unittest discover -s test`
+  - 结果：共运行 452 项，450 项通过，2 项因 Windows 缺少符号链接权限跳过，0 失败。
+- **阶段提交记录**：
+  - `f594935`：`chore(git): ignore capture data, recordings, validation artifacts, and generated hardware binaries`
+  - `41b7038`：`feat(offline): add O01-O06 capture audit, TLV2 replay, gap evidence, and polling simulation`
+  - `3a889e6`：`feat(stream): add O07 RPF1 profile protocol, O08 radar-camera replay, and audit index`
+  - `7bde928`：`feat(hardware): add parametric 77GHz radome v2 generator and geometry report`
+
+### Known Limits
+
+- 当前结果均为离线回放、虚拟时钟仿真与 `127.0.0.1` 回环压测，**不代表**树莓派实机、J9 以太网接口、板端独立剖面输出率、RF 采集时标校准、高速机械稳定性或水面 200 m 实测通过。
+- O04 仍缺少通过 `tools.preflight_tlv2_pair` 校验的同设置、共同扇区带方位空场/角反成对实录；O08 使用录制器生成的合成时钟夹具完成验证，仓库内暂未归档实机同步相机会话。
+- O05 的 `next_status_poll()` 尚未接入在线 `qd4310_scan_loop`；[radar_server.py](radar_server.py) 的 CFG 下发错误返回与串口 TLV 长度严格丢弃逻辑尚待 Phase 1 改造。
+- 当前提交与标签 `v0.2.0-o01-o08-offline` 仅保存在本地仓库，尚未 `git push` 到远端。
