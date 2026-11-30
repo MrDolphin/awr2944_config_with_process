@@ -22,6 +22,7 @@ class RadarHealthMonitor:
         self._frames_parsed = 0
         self._bytes_received = 0
         self._parser_errors = 0
+        self._malformed_packets = 0
         self._last_error: str | None = None
 
     def mark_serial_open(self, data_port: str) -> None:
@@ -51,6 +52,11 @@ class RadarHealthMonitor:
             if disconnected:
                 self._serial_connected = False
 
+    def mark_malformed_packet(self, reason: Exception | str) -> None:
+        with self._lock:
+            self._malformed_packets += 1
+            self.mark_error(reason)
+
     def mark_serial_closed(self) -> None:
         with self._lock:
             self._serial_connected = False
@@ -76,6 +82,7 @@ class RadarHealthMonitor:
                 "frames_parsed": self._frames_parsed,
                 "bytes_received": self._bytes_received,
                 "parser_errors": self._parser_errors,
+                "malformed_packets": self._malformed_packets,
                 "last_error": self._last_error,
                 "recording": dict(recording or {}),
             }

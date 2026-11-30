@@ -30,6 +30,22 @@ class RadarHealthMonitorTests(unittest.TestCase):
         monitor.mark_frame(9)
         self.assertIsNone(monitor.snapshot()["last_error"])
 
+    def test_malformed_packet_counts_as_parser_error_without_disconnect_or_frame(self):
+        monitor = RadarHealthMonitor(clock=lambda: 10.0, monotonic=lambda: 10.0)
+        monitor.mark_serial_open("fake")
+        monitor.mark_malformed_packet("truncated TLV")
+        malformed = monitor.snapshot()
+        self.assertEqual(malformed["data_status"], "waiting_for_frame")
+        self.assertEqual(malformed["parser_errors"], 1)
+        self.assertEqual(malformed["malformed_packets"], 1)
+        self.assertEqual(malformed["frames_parsed"], 0)
+        self.assertEqual(malformed["last_error"], "truncated TLV")
+        monitor.mark_frame(38315)
+        recovered = monitor.snapshot()
+        self.assertEqual(recovered["data_status"], "streaming")
+        self.assertEqual(recovered["malformed_packets"], 1)
+        self.assertIsNone(recovered["last_error"])
+
 
 if __name__ == "__main__":
     unittest.main()

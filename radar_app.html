@@ -6343,6 +6343,7 @@
                 ws.send(JSON.stringify({ type: "list_configs" }));
             } else if (data.type === 'apply_status') {
                 if (data.success) alert("雷达配置已成功下发并应用！");
+                else if (data.message) alert(`配置下发失败：${data.message}`);
                 else alert("应用失败，请检查雷达串口状态。");
             } else if (data.type === 'pointcloud_record_status') {
                 pointcloudRecording = !!data.recording;
@@ -6426,10 +6427,6 @@
         handleConfigResponse = function (data) {
             if (data.type === 'save_status' && !data.success) {
                 alert(`配置保存失败：${data.message || '请检查文件名和服务端磁盘状态'}`);
-                return;
-            }
-            if (data.type === 'apply_status' && !data.success && data.message) {
-                alert(`配置下发失败：${data.message}`);
                 return;
             }
             if (data.type === 'pointcloud_record_status') {

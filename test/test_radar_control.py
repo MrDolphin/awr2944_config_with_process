@@ -37,6 +37,20 @@ class RadarConfigManagerTests(unittest.TestCase):
             result = manager.apply("dock.cfg", "sensorStart\n", "/dev/ttyACM7", lambda *_: False)
             self.assertEqual(result, {"success": False, "filename": "dock.cfg"})
 
+    def test_apply_handles_sender_status_with_optional_message(self):
+        with tempfile.TemporaryDirectory() as directory:
+            manager = RadarConfigManager(Path(directory) / "Config")
+            for message in ("Error: sensorStart rejected", ""):
+                with self.subTest(message=message):
+                    result = manager.apply("dock.cfg", "sensorStart\n", "fake", lambda *_: (False, message))
+                    expected = {"success": False, "filename": "dock.cfg"}
+                    if message:
+                        expected["message"] = message
+                    self.assertEqual(result, expected)
+            result = manager.apply("dock.cfg", "sensorStart\n", "fake", lambda *_: (True, "Done"))
+            self.assertTrue(result["success"])
+            self.assertEqual(result["active_config"]["content"], "sensorStart\n")
+
     def test_apply_rejects_blank_content_and_sender_exceptions(self):
         with tempfile.TemporaryDirectory() as directory:
             manager = RadarConfigManager(Path(directory) / "Config")

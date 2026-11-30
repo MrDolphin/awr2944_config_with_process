@@ -10,6 +10,7 @@ import websockets
 import logging
 import os
 import math
+import re
 import subprocess
 import hashlib
 from types import SimpleNamespace
@@ -50,6 +51,9 @@ logger = logging.getLogger("RadarServer")
 
 # TI 毫米波雷达的“魔法词”
 MAGIC_WORD = b'\x02\x01\x04\x03\x06\x05\x08\x07'
+RADAR_PACKET_HEADER = struct.Struct("<8sIIIIIIII")
+RADAR_TLV_HEADER = struct.Struct("<II")
+RADAR_TLV_ITEM_SIZES = {1: 16, 2: 2, 7: 4}
 
 # 共享变量，存储最新一帧的结构化数据，供 WebSockets 广播
 latest_radar_frame = {
@@ -896,6 +900,8 @@ def _make_live_scan_assembler(config):
     period = None
     if _experimental_frame_clock_enabled():
         try:
+            if runtime_state.get("config_apply_failed"):
+                raise ValueError("the last CFG apply failed and radar cadence is unknown")
             period = frame_period_from_metadata(runtime_state)
             commands = [line.split() for line in runtime_state["active_config"]["content"].splitlines()]
             modes = [words for words in commands if words and words[0] == "dfeDataOutputMode"]
@@ -1069,8 +1075,21 @@ def auto_detect_ports(qd4310_port=""):
             
     return cfg_port, data_port
 global_cold_boot = True
+CLI_ERROR = re.compile(r"\berror\b", re.IGNORECASE)
 
-def send_config_to_radar(cfg_port_name, config_file_path):
+
+def evaluate_cli_command_response(
+    line: str, full_response: str, silence_streak: int, *, max_silence_streak: int = 5
+) -> str | None:
+    """Return the rejection reason for one CFG command, if any."""
+    if CLI_ERROR.search(full_response):
+        return f"雷达拒绝指令 {line}：{' '.join(full_response.split())}"
+    if silence_streak >= max_silence_streak:
+        return f"雷达连续 {silence_streak} 条指令无响应，最后一条：{line}"
+    return None
+
+
+def send_config_to_radar(cfg_port_name, config_file_path) -> bool | tuple[bool, str]:
     global global_cold_boot
     if not cfg_port_name:
         logger.error("❌ 找不到雷达配置端口")
@@ -1188,41 +1207,113 @@ def send_config_to_radar(cfg_port_name, config_file_path):
                     chunk = cfg_port.read(cfg_port.in_waiting).decode('utf-8', errors='ignore')
                     full_response += chunk
                     # 强匹配 mmwDemo:/>
-                    if "mmwDemo:" in full_response:
-                        prompt_found = True
+                    prompt_found = "mmwDemo:" in full_response
+                    if prompt_found or CLI_ERROR.search(full_response):
                         break
                 time.sleep(0.01)
             
-            # 清理雷达经常回传的回车换行，方便在一行显示
-            clean_resp = full_response.replace('\r', '').replace('\n', ' ').strip()
-            
+            clean_resp = " ".join(full_response.split())
+            silence_streak = 0 if clean_resp else silence_streak + 1
+            error = evaluate_cli_command_response(line, full_response, silence_streak)
+            if error:
+                logger.error("  [Radar] %s", error)
+                return False, error
+
             if prompt_found:
-                silence_streak = 0
-                if "Error" in full_response:
-                    logger.error(f"  [Radar] {line} ❌ 失败: {clean_resp}")
-                else:
-                    logger.info(f"  [Radar] {line} -> ✅ OK")
+                logger.info(f"  [Radar] {line} -> ✅ OK")
+            elif clean_resp:
+                logger.info(f"  [Radar] {line} -> ⏳ {clean_resp}")
             else:
-                if clean_resp:
-                    silence_streak = 0
-                    # 虽然没看到明确的结束符，但雷达确实“说话”了，不当做真正的 Timeout
-                    logger.info(f"  [Radar] {line} -> ⏳ {clean_resp}")
-                else:
-                    silence_streak += 1
-                    # 极其简短的静默通过，不再大惊小怪报 Warning
-                    logger.debug(f"  [Radar] {line} -> (Silent)")
-                    if silence_streak == 5:
-                        logger.error("🚨 致命异常：雷达芯片连续多次无任何响应！可能是上一条错误的参数导致雷达底层固件崩溃锁死。")
-                        logger.error("👉 唯一解法：请【物理拔除并重新插入】雷达的电源/USB连线来重启硬件！")
+                logger.debug(f"  [Radar] {line} -> (Silent)")
 
         logger.info("✅ 雷达握手配置下发流程完毕!")
-        time.sleep(0.5) 
-        cfg_port.close()
+        time.sleep(0.5)
         return True
     except Exception as e:
         logger.error(f"❌ 下发配置过程报错: {e}")
-        if 'cfg_port' in locals(): cfg_port.close()
         return False
+    finally:
+        try:
+            cfg_port.close()
+        except Exception as exc:
+            logger.warning("关闭雷达配置串口失败: %s", exc)
+
+
+def parse_radar_packet(raw_packet: bytes) -> dict:
+    """Decode a complete TI packet, allowing padding after its declared TLVs."""
+    packet_size = len(raw_packet)
+    if packet_size < RADAR_PACKET_HEADER.size:
+        raise ValueError(
+            f"truncated radar packet header: received {packet_size} bytes, need {RADAR_PACKET_HEADER.size}"
+        )
+    magic, _, declared_size, _, frame_num, cpu_cycles, detected_objects, tlv_count, _ = (
+        RADAR_PACKET_HEADER.unpack_from(raw_packet)
+    )
+    if magic != MAGIC_WORD:
+        raise ValueError(f"frame {frame_num}: invalid radar packet magic at packet byte 0: {magic.hex(' ')}")
+    if declared_size != packet_size:
+        raise ValueError(
+            f"frame {frame_num}: packet length mismatch, declared {declared_size} bytes, received {packet_size}"
+        )
+
+    points = []
+    side_info = []
+    range_profile = []
+    tlv_types = []
+    packet = memoryview(raw_packet)
+    offset = RADAR_PACKET_HEADER.size
+    for index in range(tlv_count):
+        available = packet_size - offset
+        if available < RADAR_TLV_HEADER.size:
+            kind = struct.unpack_from("<I", packet, offset)[0] if available >= 4 else "unknown"
+            raise ValueError(
+                f"frame {frame_num} TLV {index}: truncated TLV header (type {kind}) at packet byte {offset}, "
+                f"need {RADAR_TLV_HEADER.size} bytes, available {available}"
+            )
+        tlv_type, tlv_length = RADAR_TLV_HEADER.unpack_from(packet, offset)
+        offset += RADAR_TLV_HEADER.size
+        available = packet_size - offset
+        if tlv_length > available:
+            raise ValueError(
+                f"frame {frame_num} TLV {index}: truncated TLV payload at packet byte {offset}, "
+                f"type {tlv_type}, declared {tlv_length} bytes, available {available}"
+            )
+        item_size = RADAR_TLV_ITEM_SIZES.get(tlv_type)
+        if item_size is not None and tlv_length % item_size:
+            raise ValueError(
+                f"frame {frame_num} TLV {index}: type {tlv_type} length {tlv_length} at packet byte {offset} "
+                f"must be a multiple of {item_size} bytes"
+            )
+
+        tlv_types.append(tlv_type)
+        end = offset + tlv_length
+        payload = packet[offset:end]
+        if tlv_type == 1:
+            points.extend(
+                {"x": x, "y": y, "z": z, "v": v} for x, y, z, v in struct.iter_unpack("<ffff", payload)
+            )
+        elif tlv_type == 2:
+            range_profile = list(struct.unpack(f"<{tlv_length // 2}H", payload))
+        elif tlv_type == 7:
+            # TI reports SNR and noise in units of 0.1 dB.
+            side_info.extend(
+                {"snr": snr / 10.0, "noise": noise / 10.0} for snr, noise in struct.iter_unpack("<hh", payload)
+            )
+        offset = end
+
+    for point, side in zip(points, side_info):
+        point.update(side)
+    return {
+        "frame_num": frame_num,
+        "device_time_cpu_cycles": cpu_cycles,
+        "detected_object_count": detected_objects,
+        "points": points,
+        "range_profile": range_profile,
+        "tlv_types": tlv_types,
+        "side_info_count": len(side_info),
+        "has_side_info": bool(side_info),
+    }
+
 
 def radar_serial_thread(data_port_name, baud_rate, log_file="", stop_event=None):
     """Parse the radar data UART until the optional shutdown event is set.
@@ -1258,103 +1349,48 @@ def radar_serial_thread(data_port_name, baud_rate, log_file="", stop_event=None)
 
             # 【无情刮痧机器】：只要手里还有牌，就疯狂把它解包出去直到耗干！
             progress_made = False
-            while len(buffer) >= 40:
+            while len(buffer) >= RADAR_PACKET_HEADER.size:
                 m_idx = buffer.find(MAGIC_WORD)
                 if m_idx == -1:
                     if len(buffer) > 65536: buffer = buffer[-4096:]
                     break # 连魔数都没有，跳出等喂饭
                 if m_idx > 0: buffer = buffer[m_idx:]
-                if len(buffer) < 40: break
-                
-                try:
-                    h_data = struct.unpack('<8sIIIIIIII', buffer[:40])
-                    p_len, f_num, cpu_cycles, detected_objects, n_tlvs = (
-                        h_data[2], h_data[4], h_data[5], h_data[6], h_data[7]
-                    )
-                except: 
-                    buffer = buffer[1:] # 错开一位继续找
-                    continue
+                if len(buffer) < RADAR_PACKET_HEADER.size: break
 
-                # 【防死循环终极护甲】：绝不能允许 p_len 小于最小帧头（40），否则若 p_len=0 会导致 buffer 永远不缩减！
-                if p_len < 40:
-                    radar_health.mark_error(f"invalid radar packet length: {p_len}")
-                    buffer = buffer[8:] # 这是一个伪装的破损头部，跳过魔数继续往后搜！
-                    continue
-                if p_len > MAX_PACKET_LEN:
-                    radar_health.mark_error(f"oversized radar packet: {p_len}")
-                    logger.warning(f"⚠️ 异常包长 {p_len}，疑似破损帧或非预期TLV，丢弃当前魔法字后继续同步")
-                    buffer = buffer[8:]
+                _, _, p_len, _, frame_num, *_ = RADAR_PACKET_HEADER.unpack_from(buffer)
+                if not RADAR_PACKET_HEADER.size <= p_len <= MAX_PACKET_LEN:
+                    radar_health.mark_malformed_packet(
+                        f"frame {frame_num}: invalid radar packet length {p_len} bytes at packet byte 12, "
+                        f"expected {RADAR_PACKET_HEADER.size} to {MAX_PACKET_LEN} bytes"
+                    )
+                    buffer = buffer[len(MAGIC_WORD):]
                     continue
 
                 if len(buffer) < p_len: break # 这一帧还没吐完，保留现场，去等喂饭
                 
-                # 开始大解包！
                 raw_packet = bytes(buffer[:p_len])
-                f_data = buffer[40:p_len]
-                buffer = buffer[p_len:] # 💥核 心：切下一块肉，必须马上吞掉！
+                try:
+                    frame = parse_radar_packet(raw_packet)
+                except ValueError as exc:
+                    radar_health.mark_malformed_packet(exc)
+                    # A damaged packet can include the next frame's header inside its declared length.
+                    buffer = buffer[len(MAGIC_WORD):]
+                    continue
+                buffer = buffer[p_len:]
                 progress_made = True
-                
-                pts = []
-                point_side_info = []
-                range_profile = []
-                tlv_types = []
-                offset = 0
-                for _ in range(n_tlvs):
-                    try:
-                        t_type, t_len = struct.unpack('<II', f_data[offset:offset+8])
-                        tlv_types.append(t_type)
-                        offset += 8
-                        if t_type == 1:
-                            p_cnt = t_len // 16
-                            for p in range(p_cnt):
-                                x, y, z, v = struct.unpack('<ffff', f_data[offset:offset+16])
-                                pts.append({"x": x, "y": y, "z": z, "v": v})
-                                offset += 16
-                        elif t_type == 2:
-                            sample_cnt = t_len // 2
-                            # Range Profile TLV: one uint16 magnitude per range bin.
-                            fmt = '<' + ('H' * sample_cnt)
-                            profile_vals = struct.unpack(fmt, f_data[offset:offset + t_len])
-                            range_profile = list(profile_vals)
-                            offset += t_len
-                        elif t_type == 7:
-                            # Detected Points Side Info TLV: one int16 SNR + int16 noise per point.
-                            # TI demos commonly encode both values in 0.1 dB units.
-                            side_cnt = t_len // 4
-                            for p in range(side_cnt):
-                                snr_raw, noise_raw = struct.unpack('<hh', f_data[offset:offset+4])
-                                point_side_info.append({
-                                    "snr": snr_raw / 10.0,
-                                    "noise": noise_raw / 10.0
-                                })
-                                offset += 4
-                        else: offset += t_len
-                    except: 
-                        break # TLV 碎了，但这帧算看过了，不影响继续
-
-                for i, side in enumerate(point_side_info):
-                    if i < len(pts):
-                        pts[i].update(side)
-                
-                latest_radar_frame = {
-                    "frame_num": f_num,
+                range_profile = frame["range_profile"]
+                frame.update({
                     "host_time_s": time.time(),
                     "host_monotonic_s": time.monotonic(),
-                    "device_time_cpu_cycles": cpu_cycles,
-                    "detected_object_count": detected_objects,
-                    "points": pts,
-                    "range_profile": range_profile,
                     "range_profile_bin_size_m": range_profile_bin_size_m(
                         runtime_state["active_config"].get("content"), len(range_profile)
                     ) if range_profile else None,
-                    "tlv_types": tlv_types,
-                    "side_info_count": len(point_side_info),
-                    "has_side_info": len(point_side_info) > 0
-                }
-                radar_health.mark_frame(f_num)
-                add_live_radar_frame(latest_radar_frame)
-                record_pointcloud_frame(latest_radar_frame, raw_packet)
-                recording_frame = dict(latest_radar_frame)
+                })
+                latest_radar_frame = frame
+                radar_health.mark_frame(frame["frame_num"])
+                add_live_radar_frame(frame)
+                record_pointcloud_frame(frame, raw_packet)
+                recording_frame = dict(frame)
                 recording_frame["camera_sync"] = camera_sync_metadata(
                     recording_frame.get("host_monotonic_s", time.monotonic())
                 )
@@ -1364,8 +1400,8 @@ def radar_serial_thread(data_port_name, baud_rate, log_file="", stop_event=None)
                 record_radar_camera_frame(recording_frame)
                 if time.time() - stats["last_tlv"] > 5:
                     logger.info(
-                        f"📦 [TLV] frame={f_num} types={tlv_types} "
-                        f"points={len(pts)} sideInfo={len(point_side_info)}"
+                        f"📦 [TLV] frame={frame['frame_num']} types={frame['tlv_types']} "
+                        f"points={len(frame['points'])} sideInfo={frame['side_info_count']}"
                     )
                     stats["last_tlv"] = time.time()
                 
@@ -1448,11 +1484,11 @@ async def handle_client(websocket):
                         else:
                             if _experimental_frame_clock_enabled():
                                 configure_live_scan(None)
-                                # A partial CFG failure can leave the radar cadence unknown.
-                                runtime_state["active_config"] = {"name": None, "sha256": None, "content": None}
                             result = config_manager.apply(
                                 cmd.get("filename"), cmd.get("content"), runtime_state["cfg_port"], send_config_to_radar
                             )
+                            # Keep the last successful snapshot, but do not trust its cadence after a failed apply.
+                            runtime_state["config_apply_failed"] = not result["success"]
                         if result["success"]:
                             runtime_state["active_config"] = result.pop("active_config")
                         result["type"] = "apply_status"

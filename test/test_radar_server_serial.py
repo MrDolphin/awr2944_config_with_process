@@ -1,6 +1,8 @@
+import asyncio
 import importlib
+import json
 import struct
-import sys
+import tempfile
 import threading
 import types
 import unittest
@@ -11,71 +13,270 @@ from sensor_pose import SensorPoseHistory
 from tools.fusion.calibration import RadarCameraCalibration
 
 
-class RadarSerialIntegrationTests(unittest.TestCase):
-    def test_empty_packet_is_forwarded_with_header_time_and_raw_bytes(self):
-        stop_event = threading.Event()
-        packet = struct.pack(
-            "<8sIIIIIIII",
-            b"\x02\x01\x04\x03\x06\x05\x08\x07",
-            0, 40, 0, 42, 1234, 0, 0, 0,
+class FakeCliSerial:
+    def __init__(self, replies):
+        self.replies = replies
+        self.response = b""
+        self.writes = []
+        self.closed = False
+
+    @property
+    def in_waiting(self):
+        return len(self.response)
+
+    def write(self, data):
+        self.writes.append(data)
+        self.response = self.replies.get(data, b"")
+        if data in (b"\r", b"\r\n"):
+            self.response = b"mmwDemo:/>"
+
+    def read(self, count):
+        data, self.response = self.response[:count], self.response[count:]
+        return data
+
+    def reset_input_buffer(self):
+        self.response = b""
+
+    def close(self):
+        self.closed = True
+
+
+class RadarConfigSerialTests(unittest.IsolatedAsyncioTestCase):
+    async def apply_config(self, commands, replies, *, experimental_clock=False):
+        server = importlib.import_module("radar_server")
+        port = FakeCliSerial(replies)
+        original_config = {
+            "name": "old.cfg",
+            "sha256": "old",
+            "content": "dfeDataOutputMode 1\nframeCfg 0 0 16 0 656 10 1 0\nsensorStart\n",
+        }
+        registration_config = dict(server.gimbal_scan["config"], live_registration_enabled=True)
+        status = asyncio.get_running_loop().create_future()
+        now = 0.0
+
+        def advance(seconds):
+            nonlocal now
+            now += seconds
+
+        class FakeWebSocket:
+            async def __aiter__(self):
+                yield json.dumps({
+                    "type": "apply_config", "filename": "dock.cfg", "content": "\n".join(commands),
+                })
+
+            async def send(self, message):
+                response = json.loads(message)
+                if response["type"] == "apply_status":
+                    status.set_result(response)
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(server, "config_manager", server.RadarConfigManager(directory)),
+            patch.object(server, "runtime_state", {"cfg_port": "fake", "active_config": original_config}),
+            patch.object(server, "latest_radar_frame", {"frame_num": -1}),
+            patch.object(server, "global_cold_boot", True),
+            patch.object(server, "gimbal_scan", {"enabled": False}),
+            patch.object(server, "_experimental_frame_clock_enabled", return_value=experimental_clock),
+            patch.object(server, "live_scan_assembler", None),
+            patch.object(server, "websockets", types.SimpleNamespace(
+                exceptions=types.SimpleNamespace(ConnectionClosed=RuntimeError),
+            )),
+            patch.object(server.logger, "disabled", True),
+            patch.object(server.serial, "Serial", return_value=port),
+            patch.object(server, "time", types.SimpleNamespace(time=lambda: now, sleep=advance)),
+        ):
+            task = asyncio.create_task(server.handle_client(FakeWebSocket()))
+            try:
+                response = await asyncio.wait_for(status, timeout=2)
+            finally:
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+            active_config = server.runtime_state["active_config"]
+            if experimental_clock and not response["success"]:
+                with self.assertRaisesRegex(ValueError, "last CFG apply failed"):
+                    server.configure_live_scan(registration_config)
+
+        self.assertTrue(port.closed)
+        self.assertEqual(port.writes[:4], [b"sensorStop\r", b"resetDevice\r", b"\r", b"\r\n"])
+        return response, active_config, original_config, port.writes[4:]
+
+    async def test_cfg_error_blocks_later_commands_and_keeps_active_config(self):
+        commands = ["flushCfg", "channelCfg 15 1 0", "sensorStart"]
+        for error_reply in (b"Error: bad configuration\r\nmmwDemo:/>", b"eRrOr: bad configuration\r\n"):
+            for experimental_clock in (False, True):
+                with self.subTest(error_reply=error_reply, experimental_clock=experimental_clock):
+                    response, active, original, writes = await self.apply_config(
+                        commands, {b"flushCfg\r": b"Done\r\nmmwDemo:/>", b"channelCfg 15 1 0\r": error_reply},
+                        experimental_clock=experimental_clock,
+                    )
+                    self.assertEqual(writes, [b"flushCfg\r", b"channelCfg 15 1 0\r"])
+                    self.assertFalse(response["success"])
+                    self.assertNotIn("active_config", response)
+                    self.assertIn("channelCfg 15 1 0", response["message"])
+                    self.assertIn(error_reply.decode().replace("\r\n", " ").strip(), response["message"])
+                    self.assertIs(active, original)
+
+    async def test_cfg_fifth_silent_command_blocks_later_commands(self):
+        commands = [f"cmd{i}" for i in range(1, 8)]
+        response, active, original, writes = await self.apply_config(commands, {})
+
+        self.assertEqual(writes, [f"cmd{i}\r".encode() for i in range(1, 6)])
+        self.assertFalse(response["success"])
+        self.assertNotIn("active_config", response)
+        self.assertIn("cmd5", response["message"])
+        self.assertIn("连续 5 条指令无响应", response["message"])
+        self.assertIs(active, original)
+
+    async def test_cfg_partial_reply_resets_silence_and_normal_replies_succeed(self):
+        commands = [f"cmd{i}" for i in range(1, 11)]
+        response, active, _, writes = await self.apply_config(
+            commands, {b"cmd5\r": b"Done\r\n", b"cmd10\r": b"Done\r\nmmwDemo:/>"},
         )
 
-        class FakeSerial:
-            def __init__(self, *args, **kwargs):
-                self.buffer = bytearray(packet)
+        self.assertEqual(writes, [f"{command}\r".encode() for command in commands])
+        self.assertTrue(response["success"])
+        self.assertEqual(active["name"], "dock.cfg")
 
+
+class RadarSerialIntegrationTests(unittest.TestCase):
+    @staticmethod
+    def packet(frame_num, payload=b"", *, tlv_count=0, object_count=0, declared_length=None):
+        return struct.pack(
+            "<8sIIIIIIII", b"\x02\x01\x04\x03\x06\x05\x08\x07",
+            0, 40 + len(payload) if declared_length is None else declared_length,
+            0, frame_num, 1234, object_count, tlv_count, 0,
+        ) + payload
+
+    def run_stream(self, *chunks):
+        server = importlib.import_module("radar_server")
+        stop_event = threading.Event()
+        pending = list(chunks)
+        initial = {"frame_num": 41}
+        monitor = server.RadarHealthMonitor()
+
+        class FakeSerial:
             @property
             def in_waiting(self):
-                return len(self.buffer)
+                return len(pending[0]) if pending else 0
 
             def read(self, _count):
-                data = bytes(self.buffer)
-                self.buffer.clear()
-                stop_event.set()
+                data = pending.pop(0)
+                if not pending:
+                    stop_event.set()
                 return data
 
             def reset_input_buffer(self):
                 pass
 
-        previous_serial = sys.modules.get("serial")
-        previous_websockets = sys.modules.get("websockets")
-        sys.modules["serial"] = types.SimpleNamespace(Serial=FakeSerial)
-        sys.modules["websockets"] = types.SimpleNamespace(
-            exceptions=types.SimpleNamespace(ConnectionClosed=RuntimeError)
-        )
-        sys.modules.pop("radar_server", None)
-        try:
-            server = importlib.import_module("radar_server")
-            captured = []
-            synchronized_captures = []
-            server.record_pointcloud_frame = lambda frame, raw_packet: captured.append((frame, raw_packet))
-            server.record_radar_camera_frame = lambda frame: synchronized_captures.append(frame)
-            previous_disabled = server.logger.disabled
-            server.logger.disabled = True
-            try:
-                server.radar_serial_thread("fake", 3125000, stop_event=stop_event)
-            finally:
-                server.logger.disabled = previous_disabled
-        finally:
-            sys.modules.pop("radar_server", None)
-            if previous_serial is None:
-                sys.modules.pop("serial", None)
-            else:
-                sys.modules["serial"] = previous_serial
-            if previous_websockets is None:
-                sys.modules.pop("websockets", None)
-            else:
-                sys.modules["websockets"] = previous_websockets
+            def close(self):
+                pass
 
-        self.assertEqual(len(captured), 1)
-        frame, raw_packet = captured[0]
-        self.assertEqual(raw_packet, packet)
+        with (
+            patch.object(server.serial, "Serial", return_value=FakeSerial()),
+            patch.object(server, "radar_health", monitor),
+            patch.object(server, "latest_radar_frame", initial),
+            patch.object(server, "add_live_radar_frame") as live,
+            patch.object(server, "record_pointcloud_frame") as points,
+            patch.object(server, "record_radar_camera_frame") as camera,
+            patch.object(server.logger, "disabled", True),
+        ):
+            server.radar_serial_thread("fake", 3125000, stop_event=stop_event)
+            return server.latest_radar_frame, monitor.snapshot(), live, points, camera
+
+    def test_empty_packet_is_forwarded_with_header_time_and_raw_bytes(self):
+        packet = self.packet(42)
+        frame, health, live, points, camera = self.run_stream(packet)
+
+        points.assert_called_once_with(frame, packet)
+        live.assert_called_once_with(frame)
+        camera.assert_called_once()
+        self.assertEqual(camera.call_args.args[0]["frame_num"], 42)
+        self.assertEqual(health["frames_parsed"], 1)
         self.assertEqual(frame["frame_num"], 42)
         self.assertEqual(frame["device_time_cpu_cycles"], 1234)
         self.assertEqual(frame["detected_object_count"], 0)
         self.assertEqual(frame["points"], [])
-        self.assertEqual(len(synchronized_captures), 1)
-        self.assertEqual(synchronized_captures[0]["frame_num"], 42)
+
+    def test_parser_rejects_invalid_packet_headers(self):
+        server = importlib.import_module("radar_server")
+        packet = self.packet(42)
+        for raw, reason in (
+            (packet[:39], "truncated radar packet header"),
+            (b"\x00" * 8 + packet[8:], "invalid radar packet magic"),
+            (self.packet(42, declared_length=64), "frame 42.*declared 64 bytes, received 40"),
+        ):
+            with self.subTest(reason=reason):
+                with self.assertRaisesRegex(ValueError, reason):
+                    server.parse_radar_packet(raw)
+
+    def test_padded_tlv_frame_decodes_point_profile_and_side_info(self):
+        tlvs = (
+            struct.pack("<IIffff", 1, 16, 1.0, 2.0, 3.0, -0.5)
+            + struct.pack("<IIHH", 2, 4, 10, 20)
+            + struct.pack("<IIhh", 7, 4, 123, -45)
+        )
+        unpadded = self.packet(42, tlvs, tlv_count=3, object_count=1)
+        packet = self.packet(42, tlvs + bytes(-len(unpadded) % 32), tlv_count=3, object_count=1)
+        frame, health, live, points, camera = self.run_stream(packet)
+
+        points.assert_called_once_with(frame, packet)
+        live.assert_called_once_with(frame)
+        camera.assert_called_once()
+        self.assertEqual(health["frames_parsed"], 1)
+        self.assertEqual(health["malformed_packets"], 0)
+        self.assertEqual(frame["tlv_types"], [1, 2, 7])
+        self.assertEqual(frame["range_profile"], [10, 20])
+        self.assertEqual(frame["points"], [
+            {"x": 1.0, "y": 2.0, "z": 3.0, "v": -0.5, "snr": 12.3, "noise": -4.5},
+        ])
+        self.assertEqual(frame["side_info_count"], 1)
+        self.assertTrue(frame["has_side_info"])
+
+    def test_malformed_tlvs_are_counted_and_never_published(self):
+        first_tlv = struct.pack("<IIffff", 1, 16, 1.0, 2.0, 3.0, 0.0)
+        for bad_tlv, reason in (
+            (struct.pack("<I", 2), "truncated TLV header (type 2)"),
+            (struct.pack("<IIH", 2, 4, 1), "truncated TLV payload"),
+            (struct.pack("<II", 1, 15) + bytes(15), "type 1 length 15"),
+            (struct.pack("<II", 2, 3) + bytes(3), "type 2 length 3"),
+            (struct.pack("<II", 7, 2) + bytes(2), "type 7 length 2"),
+        ):
+            with self.subTest(reason=reason):
+                packet = self.packet(42, first_tlv + bad_tlv, tlv_count=2, object_count=1)
+                frame, health, live, points, camera = self.run_stream(packet)
+
+                self.assertEqual(frame, {"frame_num": 41})
+                self.assertEqual(health["frames_parsed"], 0)
+                self.assertEqual(health["malformed_packets"], 1)
+                self.assertEqual(health["parser_errors"], 1)
+                self.assertIsNone(health["last_frame_num"])
+                self.assertIn("frame 42 TLV 1", health["last_error"])
+                self.assertIn(reason, health["last_error"])
+                self.assertIn("packet byte", health["last_error"])
+                live.assert_not_called()
+                points.assert_not_called()
+                camera.assert_not_called()
+
+    def test_recovers_frame_38315_from_declared_span_of_truncated_frame_38314(self):
+        valid_tlv = struct.pack("<IIffff", 1, 16, 1.0, 2.0, 3.0, 0.0)
+        truncated_tlv = struct.pack("<IIH", 2, 256, 10)
+        broken = self.packet(38314, valid_tlv + truncated_tlv, tlv_count=2, declared_length=128)
+        profile = struct.pack("<II2H", 2, 4, 10, 20)
+        good = self.packet(38315, profile + bytes(12), tlv_count=1)
+        self.assertLess(len(broken), 128)
+        self.assertGreaterEqual(len(broken + good), 128)
+        frame, health, live, points, camera = self.run_stream(broken, good)
+
+        self.assertEqual(frame["frame_num"], 38315)
+        self.assertEqual(frame["range_profile"], [10, 20])
+        self.assertEqual(health["last_frame_num"], 38315)
+        self.assertEqual(health["frames_parsed"], 1)
+        self.assertEqual(health["malformed_packets"], 1)
+        live.assert_called_once_with(frame)
+        points.assert_called_once_with(frame, good)
+        camera.assert_called_once()
+        self.assertEqual(camera.call_args.args[0]["frame_num"], 38315)
 
 
 class CameraServiceLifecycleTests(unittest.TestCase):

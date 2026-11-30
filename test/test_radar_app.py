@@ -247,6 +247,39 @@ class RadarAppTests(unittest.TestCase):
     def _new_browser(self, playwright):
         return playwright.chromium.launch(headless=True, executable_path=str(CHROME_EXECUTABLE))
 
+    def test_apply_status_shows_radar_error_reason_and_default_fallback(self):
+        page_url = (Path(__file__).resolve().parents[1] / "radar_app.html").as_uri()
+        with sync_playwright() as playwright:
+            browser = self._new_browser(playwright)
+            page = browser.new_page()
+            page.add_init_script("""
+                window.applyAlerts = [];
+                window.alert = message => window.applyAlerts.push(message);
+                window.WebSocket = class {
+                    constructor() { window.mockRadarSocket = this; }
+                };
+            """)
+            page.goto(page_url)
+            page.locator("#connectBtn").click()
+            alerts = page.evaluate("""() => {
+                for (const result of [
+                    {success: false, message: 'channelCfg: Error - bad configuration'},
+                    {success: false},
+                    {success: true},
+                ]) {
+                    window.mockRadarSocket.onmessage({
+                        data: JSON.stringify({type: 'apply_status', ...result}),
+                    });
+                }
+                return window.applyAlerts;
+            }""")
+            self.assertEqual(alerts, [
+                "配置下发失败：channelCfg: Error - bad configuration",
+                "应用失败，请检查雷达串口状态。",
+                "雷达配置已成功下发并应用！",
+            ])
+            browser.close()
+
     def test_radar_endpoint_history_is_selectable_after_switching_and_refreshing(self):
         page_url = (Path(__file__).resolve().parents[1] / "radar_app.html").as_uri()
         first, second, third = "172.20.10.10:8765", "192.168.43.36:8765", "192.168.1.42:9000"

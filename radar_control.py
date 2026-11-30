@@ -10,7 +10,7 @@ from typing import Any, Callable
 from radar_runtime import ConfigPathError, config_snapshot, resolve_config_path
 
 
-ConfigSender = Callable[[str, str], bool]
+ConfigSender = Callable[[str, str], bool | tuple[bool, str]]
 _CONFIG_ERRORS = (ConfigPathError, OSError, UnicodeError, TypeError)
 
 
@@ -62,12 +62,15 @@ class RadarConfigManager:
                 path = self._write_text(filename, content)
             path = resolve_config_path(self._config_root, filename, must_exist=True)
             try:
-                success = bool(send_config(cfg_port, str(path)))
+                status = send_config(cfg_port, str(path))
+                success, message = status if isinstance(status, tuple) else (bool(status), "")
             except Exception as exc:
                 return {"success": False, "filename": path.name, "message": f"radar apply failed: {exc}"}
             result: dict[str, Any] = {"success": success, "filename": path.name}
             if success:
                 result["active_config"] = config_snapshot(path)
+            elif message:
+                result["message"] = message
             return result
         except _CONFIG_ERRORS as exc:
             return {"success": False, "message": str(exc)}
