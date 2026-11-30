@@ -113,11 +113,11 @@ class CfgPhysicsTests(unittest.TestCase):
 
     def test_presets_have_the_requested_waveforms_and_no_guardrail_conflicts(self):
         presets = (
-            ("near_docking_40m", "77 15 6 52 0 0 50 0 1024 25000 0 0 158", 40, 21.44),
-            ("mid_fine_100m", "76 10 6 49 0 0 18 0 1024 25000 1 1 168", 100, 18.88),
-            ("far_avoidance_250m", "76 10 6 49 0 0 7.5 0 1024 25000 1 1 172", 250, 18.88),
+            ("near_docking_40m", "77 15 6 52 0 0 50 1 1024 25000 0 0 158", 40, 21.44, 14),
+            ("mid_fine_100m", "76 10 6 49 0 0 18 1 1024 25000 1 1 168", 100, 18.88, 15),
+            ("far_avoidance_250m", "76 10 6 49 0 0 7.5 1 1024 25000 1 1 172", 250, 18.88, 15),
         )
-        for name, profile, distance, duty in presets:
+        for name, profile, distance, duty, vmax in presets:
             with self.subTest(preset=name):
                 raw = (CONFIG_DIR / f"preset_{name}.cfg").read_bytes()
                 self.assertNotIn(b"\r", raw)
@@ -125,10 +125,17 @@ class CfgPhysicsTests(unittest.TestCase):
                 self.assertTrue(cfg.startswith("% 理论候选配置，待实机核验（不代表已通过实测验收）\n"))
                 commands = cfg.splitlines()
                 for command in (
-                    "channelCfg 15 1 0 0 0", "adcCfg 2 0", f"profileCfg 0 {profile}",
-                    "chirpCfg 0 0 0 0 0 0 0 1", "frameCfg 0 0 32 0 1024 10 1 0",
-                    "guiMonitor -1 1 1 0 0 0 1", "clutterRemoval -1 0",
-                    f"cfarFovCfg -1 0 0 {distance}", "sensorStart",
+                    "channelCfg 15 1 0 0 0",
+                    "adcCfg 2 0",
+                    f"profileCfg 0 {profile}",
+                    "chirpCfg 0 0 0 0 0 0 0 1",
+                    "frameCfg 0 0 32 0 1024 10 1 0",
+                    "guiMonitor -1 1 1 0 0 0 1",
+                    "antGeometryCfg 1 0 1 1 1 2 1 3 0 2 0 3 0 4 0 5 1 4 1 5 1 6 1 7 1 8 1 9 1 10 1 11 0.5 0.8",
+                    "clutterRemoval -1 0",
+                    f"cfarFovCfg -1 0 0 {distance}",
+                    f"cfarFovCfg -1 1 -{vmax} {vmax}.00",
+                    "sensorStart",
                 ):
                     self.assertIn(command, commands)
                 result = analyze_cfg_physics(cfg)
