@@ -41,13 +41,11 @@
   - 三套预设均通过理论护栏。靠泊、精细、避障预设的 512 格末格分别为 37.40 m、103.89 m、249.34 m，占空比分别为 21.44%、18.88%、18.88%。UART 以每帧 32 点估算均为 56.32%，模型涵盖帧头、距离剖面、stats 和点云。
   - 离线验收共 104 项通过。`test_cfg_physics.py` 6 项，`test_offline_range_axis.py` 13 项，`test_radar_control.py` 6 项，`test_radar_app.py` 79 项。预设的板端运行和现场探测距离仍待实机核验。
 
-- [ ] **P1.4 接入 O05 格点轮询 + `rf_latency_s` / `device_time_cpu_cycles` 时基 + CW/CCW 延迟拟合 CLI**
-  - **目标文件**：`radar_server.py`（第 418–458 行）、`scan_registration.py`、`live_scan.py`、新增 `tools/calibrate_scan_latency.py`、相关单元测试
-  - **实施内容**：
-    1. 在 `qd4310_scan_loop` 中通过显式配置开关接入 `qd4310_motor.py` 已实现的 `next_status_poll()`，按目标 RPM 自适应轮询周期，默认安全门限与开关策略保持向后兼容。
-    2. 在 `scan_registration.py` 与 `live_scan.py` 新增显式 `rf_latency_s`（默认 `0.0`）补偿参数及基于包头 `device_time_cpu_cycles` 的去抖时基实验开关。
-    3. 新增纯离线 CLI 工具 `tools/calibrate_scan_latency.py`，基于 CW/CCW 双向扫描录制拟合估计总链路时延与机械零偏，附完整单测。
-  - **验收命令**：`test_encoder_poll_simulation.py`、`test_live_scan.py` 及新增延迟校准单元测试。
+- [x] **P1.4 接入 O05 格点轮询 + `rf_latency_s` / `device_time_cpu_cycles` 时基 + CW/CCW 延迟拟合 CLI**（`cc30dba`）
+  - QD4310 默认使用 `fixed_wait`。显式配置 `qd4310_poll_policy=deadline` 或设置 `RADAR_QD4310_POLL_POLICY=deadline` 后，方向核验和实时配准按目标转速计算格点周期。状态返回所选策略与累计跳过的格点数。
+  - 默认按主机解析时钟配准，`registration_rf_latency_s` 为 0，`registration_rf_time_calibrated` 为 false。`registration_clock_mode` 可显式选择主机解析、CFG 帧计数估计或 32 位设备周期回归。配置延迟后按平移后的时间查找编码器括区。录制、实时状态和 TLV2 方位线携带时基、延迟和标定标志。
+  - `tools/calibrate_scan_latency.py` 在每个方向至少使用两圈中各一条有效配准的 TLV2 目标峰值，并核对两份原始 CFG 的 SHA-256。可用 `--bin-range FIRST LAST` 指定包含端点的零基目标距离格，用 `--target-true-yaw-deg` 提供独立测得的方位以计算零偏。
+  - 七组指定离线测试分别通过，同进程合跑 125 项通过。合成数据验证了超时跳槽和调速、设备计数回绕与重置、旧括区延迟配准，以及跨零度的 20 ms 延迟拟合和 CFG 不一致拒绝。全量回归使用测试进程内的 Windows 无 WMI 回退，共 495 项，493 项通过，2 项因符号链接权限跳过。实机轮询、RF 时延和机械零偏仍由 H2 现场采集验收。
 
 ---
 
