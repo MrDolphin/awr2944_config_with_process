@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>雷达与相机 · 离线回放</title>
+<style>
+    :root { color-scheme:dark; --base:#0b151d; --panel:#13242e; --edge:#2d4f59; --text:#d9eced; --signal:#82efda; --warn:#ffd18e; }
+    * { box-sizing:border-box; }
+    body { margin:0; background:var(--base); color:var(--text); font:16px/1.5 system-ui,sans-serif; }
+    main { max-width:1100px; margin:auto; padding:24px; }
+    h1 { margin:0; font-size:clamp(23px,4vw,36px); }
+    h2 { margin:0 0 10px; font-size:17px; font-weight:600; }
+    header p { margin:6px 0 18px; color:var(--warn); }
+    nav, .readout { display:flex; flex-wrap:wrap; align-items:center; gap:10px 16px; margin:12px 0; }
+    button, select { border:1px solid var(--edge); background:var(--panel); color:var(--text); padding:7px 11px; border-radius:4px; font:inherit; }
+    :focus-visible { outline:2px solid var(--signal); outline-offset:2px; }
+    .readout { border-block:1px solid var(--edge); padding:9px 0; font:14px/1.5 ui-monospace,monospace; }
+    #pairState { color:var(--warn); font-weight:600; }
+    #pairState[data-status="matched"] { color:var(--signal); }
+    .views { display:grid; grid-template-columns:minmax(240px, 0.75fr) minmax(280px, 1.25fr); gap:12px; }
+    section { min-width:0; padding:12px; border:1px solid var(--edge); background:var(--panel); border-radius:4px; }
+    canvas { display:block; width:100%; max-height:420px; object-fit:contain; }
+    .picture { position:relative; min-height:38px; }
+    #cameraFrame { display:block; width:100%; height:auto; }
+    #cameraFrame[hidden] { display:none; }
+    #projection { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; }
+    #projection circle { fill:none; stroke:var(--warn); stroke-width:2; vector-effect:non-scaling-stroke; }
+    .notice { color:var(--warn); margin:9px 0 0; font-size:14px; }
+    @media (max-width:650px) { .views { grid-template-columns:1fr; } main { padding:14px; } }
+</style>
+<main>
+    <header>
+        <h1>雷达与相机 · 离线回放</h1>
+        <p id="clockBasis">同一主机接收时钟，不是硬件触发同步。</p>
+    </header>
+    <nav aria-label="回放控制">
+        <button id="previous" type="button">上一帧</button>
+        <button id="play" type="button" aria-pressed="false">播放</button>
+        <button id="next" type="button">下一帧</button>
+        <label for="framePicker">跳到帧</label><select id="framePicker"></select>
+    </nav>
+    <div class="readout" aria-live="polite">
+        <strong id="frameIdentity"></strong><span id="pairState"></span><span id="clockDifference"></span>
+        <span id="calibrationState"></span>
+    </div>
+    <div class="views">
+        <section aria-label="雷达点云">
+            <h2>雷达点云 <small id="radarScale"></small></h2>
+            <canvas id="radar" width="400" height="400"></canvas>
+        </section>
+        <section aria-label="归档相机画面">
+            <h2>归档相机画面</h2>
+            <div class="picture">
+                <img id="cameraFrame" alt="该雷达帧对应的归档相机图像" hidden>
+                <svg id="projection" aria-hidden="true"></svg>
+            </div>
+            <p id="pictureState" class="notice"></p>
+        </section>
+    </div>
+</main>
+<script type="application/json" id="replayData">__EMBEDDED_REPLAY_JSON__</script>
+<script>
+    const replay = JSON.parse(document.getElementById('replayData').textContent);
+    const $ = id => document.getElementById(id);
+    const ticks = replay.frames;
+    const photo = $('cameraFrame'), projection = $('projection');
+    const labels = {
+        matched:'已匹配', degraded:'时间差偏大，不配对', stale:'时间差超限，不配对',
+        clock_rollback:'时钟回退，不配对', index_mismatch:'归档索引不一致，不配对',
+        camera_epoch_changed:'相机帧号与时标不再唯一，不配对',
+        no_camera_candidate:'没有归档相机候选帧', camera_image_missing:'归档 JPEG 缺失',
+        camera_image_invalid:'归档 JPEG 不可读', recorded_pair_not_matched:'原记录未通过配对门限',
+    };
+    const calibrationLabels = {
+        available:'按所选外参计算投影；不是现场标定验收。', not_calibrated:'未标定 · 未提供外参；不投影。',
+        invalid_calibration:'未标定 · 外参或内参无效；不投影。', image_size_mismatch:'外参与图像尺寸不符；不投影。',
+        fixed_camera_pose_unusable:'固定相机的姿态缺失、过期或包含不支持的俯仰／滚转；不投影。',
+        recorded_calibration_mismatch:'所选外参与归档的外参标识不同；不投影。',
+        pair_not_matched:'未建立可靠配对；不投影。',
+    };
+    const signed = v => Number.isFinite(v) ? `${v >= 0 ? '+' : ''}${v.toFixed(2)} ms` : '未知';
+    let current = 0, timer = null, renderId = 0;
+    const plot = $('radar'), ctx = plot.getContext('2d');
+    const scale = Math.max(1, ...ticks.map(row => Math.max(0, ...row.radar_points_m.map(p => Math.hypot(p[0], p[1])))));
+    $('radarScale').textContent = `±${scale.toFixed(1)} m`;
+    if (replay.evidence_kind === 'synthetic_fixture') $('clockBasis').textContent = '合成验证夹具 · 不是现场同步或空间标定证据。';
+    for (const row of ticks) {
+        const item = new Option(`索引 ${row.record_index} · 雷达 #${row.radar_frame_num ?? '未知'}`, String(row.record_index));
+        $('framePicker').append(item);
+    }
+
+    function drawPoints(row) {
+        const mid = 200, radius = 183;
+        ctx.fillStyle = '#0b151d'; ctx.fillRect(0, 0, 400, 400);
+        ctx.strokeStyle = '#2d4f59'; ctx.beginPath();
+        for (const r of [radius/3, 2*radius/3, radius]) { ctx.moveTo(mid + r, mid); ctx.arc(mid, mid, r, 0, Math.PI*2); }
+        ctx.moveTo(mid, mid-radius); ctx.lineTo(mid, mid+radius);
+        ctx.moveTo(mid-radius, mid); ctx.lineTo(mid+radius, mid); ctx.stroke();
+        ctx.fillStyle = '#82efda';
+        for (const [x,y] of row.radar_points_m) {
+            ctx.beginPath(); ctx.arc(mid + x*radius/scale, mid - y*radius/scale, 3, 0, Math.PI*2); ctx.fill();
+        }
+    }
+
+    function render() {
+        const row = ticks[current], key = ++renderId;
+        $('framePicker').selectedIndex = current;
+        $('previous').disabled = current === 0;
+        $('next').disabled = current === ticks.length - 1;
+        $('frameIdentity').textContent = `雷达 #${row.radar_frame_num ?? '未知'} · 相机候选 #${row.candidate_camera_frame_id ?? '无'}`;
+        $('pairState').dataset.status = row.status;
+        $('pairState').textContent = labels[row.status] || '未判定';
+        $('clockDifference').textContent = `相机 − 雷达：${signed(row.raw_offset_ms)}` +
+            (replay.offset_ms ? ` · 加入偏移后 ${signed(row.adjusted_offset_ms)}` : '');
+        const calibration = replay.calibration_status;
+        $('calibrationState').textContent = calibration === 'available'
+            ? '外参已载入 · ' + (calibrationLabels[row.projection_reason] || '未投影。')
+            : (calibrationLabels[calibration] || '未标定；不投影。');
+        photo.hidden = true;
+        photo.onload = photo.onerror = null;
+        photo.removeAttribute('src');
+        projection.replaceChildren();
+        $('pictureState').textContent = row.image_id === null ? labels[row.status] : '正在载入归档画面';
+        drawPoints(row);
+        if (row.image_id === null) return;
+        photo.onload = () => {
+            if (key !== renderId) return;
+            if (photo.naturalWidth !== row.image_size[0] || photo.naturalHeight !== row.image_size[1]) {
+                $('pictureState').textContent = '画面尺寸与回放记录不符；不显示。'; return;
+            }
+            photo.hidden = false;
+            $('pictureState').textContent = '';
+            projection.setAttribute('viewBox', `0 0 ${row.image_size.join(' ')}`);
+            for (const [u,v] of row.projected) {
+                const mark = document.createElementNS('http://www.w3.org/2000/svg','circle');
+                mark.setAttribute('cx', u); mark.setAttribute('cy', v);
+                mark.setAttribute('r', Math.max(2, row.image_size[0] / 180));
+                projection.append(mark);
+            }
+        };
+        photo.onerror = () => {
+            if (key === renderId) $('pictureState').textContent = '归档相机画面无法解码；不显示投影。';
+        };
+        photo.src = `data:image/jpeg;base64,${replay.images[String(row.image_id)]}`;
+    }
+
+    function stop() {
+        clearInterval(timer); timer = null;
+        $('play').textContent = '播放'; $('play').setAttribute('aria-pressed', 'false');
+    }
+    function jump(pos) { stop(); current = pos; render(); }
+    $('previous').onclick = () => jump(current - 1);
+    $('next').onclick = () => jump(current + 1);
+    $('framePicker').onchange = event => jump(event.target.selectedIndex);
+    $('play').onclick = () => {
+        if (timer !== null) return stop();
+        if (current === ticks.length - 1) { current = 0; render(); }
+        $('play').textContent = '暂停'; $('play').setAttribute('aria-pressed', 'true');
+        timer = setInterval(() => {
+            if (current + 1 >= ticks.length) return stop();
+            current++; render();
+        }, 400);
+    };
+    render();
+</script>
+</html>
