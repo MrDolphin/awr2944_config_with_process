@@ -9,6 +9,32 @@ from scan_registration import (
 
 
 class ScanRegistrationTests(unittest.TestCase):
+    def test_device_clock_fit_uses_wrapped_cycles_and_smooths_host_jitter(self):
+        from scan_registration import DeviceCycleClock
+
+        clock = DeviceCycleClock()
+        self.assertEqual(clock.observe(2**32 - 100, 10.00), (10.0, None))
+        self.assertEqual(clock.observe(0, 10.02), (10.02, None))
+        estimated, status = clock.observe(100, 10.05)
+        self.assertIsNone(status)
+        self.assertAlmostEqual(estimated, 10.0483333333)
+        self.assertEqual(clock.observe(100, 10.06), (None, "duplicate_device_clock_counter"))
+        for invalid in (None, -1, 2**32, True, 110.0):
+            self.assertEqual(clock.observe(invalid, 10.06), (None, "invalid_device_clock_counter"))
+        self.assertEqual(clock.observe(200, 10.25), (10.25, "device_clock_reset"))
+        self.assertEqual(clock.observe(300, 10.24), (10.24, "device_clock_reset"))
+        self.assertEqual(clock.observe(400, 10.26), (10.26, None))
+
+    def test_device_clock_fit_keeps_only_the_latest_64_observations(self):
+        from scan_registration import DeviceCycleClock
+
+        clock = DeviceCycleClock()
+        clock.observe(0, 9.99)
+        for n in range(1, 65):
+            estimate, status = clock.observe(n, 10 + n * 0.01)
+            self.assertIsNone(status)
+        self.assertAlmostEqual(estimate, 10.64, places=12)
+
     def test_encoder_direction_verifier_handles_wrap_and_ignores_jitter(self):
         increasing = EncoderDirectionVerifier(min_travel_deg=2.0)
         self.assertIsNone(increasing.add_angle(359.0))

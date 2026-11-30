@@ -29,9 +29,12 @@ from tools.camera.camera_config import load_camera_config
 from tools.camera.camera_http import CameraHttpServer
 from tools.fusion.calibration import CalibrationError, load_calibration
 from tools.fusion.projection import project_radar_point
-from qd4310_motor import Qd4310Motor, list_qdrive_ports, validate_direction, validate_rpm
+from qd4310_motor import (
+    Qd4310Motor, list_qdrive_ports, next_status_poll, status_poll_period_ns,
+    validate_direction, validate_rpm,
+)
 from live_scan import LiveScanAssembler
-from scan_registration import EncoderDirectionVerifier
+from scan_registration import FRAME_COUNTER_CLOCK, HOST_PARSE_CLOCK, EncoderDirectionVerifier
 from range_profile_axis import range_profile_bin_size_m
 from tools.analyze_scan_timing import frame_period_from_metadata
 
@@ -247,6 +250,8 @@ gimbal_scan = {
     "motor_speed_rpm": None,
     "motor_angle_sample_monotonic_s": None,
     "owner": None,
+    "poll_policy": "fixed_wait",
+    "poll_skipped_slots": 0,
     "encoder_direction_detected": None,
     "encoder_direction_verified": False,
     "encoder_direction_observed_travel_deg": 0.0,
@@ -270,6 +275,7 @@ gimbal_scan = {
         "scan_settle_s": 0.25,
         "servo_port": "/dev/ttyUSB0",
         "qd4310_port": "",
+        "qd4310_poll_policy": "fixed_wait",
         "live_registration_enabled": False,
         "registration_direction": 1,
         "registration_zero_deg": 0.0,
@@ -279,6 +285,9 @@ gimbal_scan = {
         "registration_max_query_duration_s": 0.05,
         "registration_max_span_deg": 10.0,
         "registration_stale_after_s": 1.0,
+        "registration_clock_mode": None,
+        "registration_rf_latency_s": 0.0,
+        "registration_rf_time_calibrated": False,
         "encoder_direction_detected": None,
         "encoder_direction_verified": False,
         "encoder_direction_observed_travel_deg": 0.0,
@@ -404,6 +413,12 @@ def motor_scan_loop(config, stop_event):
             gimbal_scan["status"] = "idle"
 
 
+def _validate_qd4310_poll_policy(policy):
+    if policy not in ("fixed_wait", "deadline"):
+        raise ValueError("qd4310_poll_policy (RADAR_QD4310_POLL_POLICY) must be fixed_wait or deadline")
+    return policy
+
+
 def qd4310_scan_loop(config, stop_event):
     """Run the explicitly requested USB motor until a stop event arrives."""
     motor = Qd4310Motor(config["qd4310_port"])
@@ -411,6 +426,10 @@ def qd4310_scan_loop(config, stop_event):
     verifier = EncoderDirectionVerifier() if verify_direction else None
     pending_verification_samples = []
     try:
+        policy = _validate_qd4310_poll_policy(config.get("qd4310_poll_policy", "fixed_wait"))
+        gimbal_scan.update(poll_policy=policy, poll_skipped_slots=0)
+        max_span_deg = config.get("registration_max_span_deg", 10.0)
+        poll_slot_ns = None
         if stop_event.is_set():
             return
         gimbal_scan["status"] = "opening"
@@ -420,6 +439,10 @@ def qd4310_scan_loop(config, stop_event):
         gimbal_scan["last_update_s"] = time.time()
         last_telemetry = time.monotonic()
         while not stop_event.is_set():
+            fast_poll = verify_direction or live_scan_assembler is not None
+            deadline_poll = policy == "deadline" and fast_poll
+            if deadline_poll and poll_slot_ns is None:
+                poll_slot_ns = time.monotonic_ns()
             sample = motor.read_status_timed()
             if sample is not None:
                 if not sample["enabled"]:
@@ -459,7 +482,17 @@ def qd4310_scan_loop(config, stop_event):
                 last_telemetry = time.monotonic()
             elif time.monotonic() - last_telemetry > 1.0:
                 raise RuntimeError("QD4310 status unavailable for over 1 second")
-            stop_event.wait(0.02 if verify_direction or live_scan_assembler is not None else 0.2)
+            if deadline_poll:
+                period_ns = status_poll_period_ns(
+                    float(gimbal_scan.get("rpm", config["rpm"])), max_span_deg=max_span_deg,
+                )
+                completed_ns = time.monotonic_ns()
+                poll_slot_ns, skipped = next_status_poll(poll_slot_ns, completed_ns, period_ns)
+                gimbal_scan["poll_skipped_slots"] += skipped
+                stop_event.wait((poll_slot_ns - completed_ns) / 1e9)
+            else:
+                poll_slot_ns = None
+                stop_event.wait(0.02 if verify_direction or live_scan_assembler is not None else 0.2)
         gimbal_scan["status"] = "stopping"
     except Exception as exc:
         gimbal_scan["last_error"] = str(exc)
@@ -702,8 +735,15 @@ def start_gimbal_scan(params):
         try:
             config["rpm"] = validate_rpm(config["rpm"])
             config["direction"] = validate_direction(params.get("direction", "ccw"))
+            policy = _validate_qd4310_poll_policy(params.get(
+                "qd4310_poll_policy",
+                os.environ.get("RADAR_QD4310_POLL_POLICY", config["qd4310_poll_policy"]),
+            ))
+            if policy == "deadline" and config["live_registration_enabled"]:
+                status_poll_period_ns(config["rpm"], max_span_deg=config["registration_max_span_deg"])
         except ValueError as exc:
             return False, str(exc)
+        config["qd4310_poll_policy"] = policy
         config["mode"] = "qd4310"
         if config["live_registration_enabled"]:
             try:
@@ -728,6 +768,8 @@ def start_gimbal_scan(params):
         "config": config,
         "last_error": "",
         "status": "starting",
+        "poll_policy": config["qd4310_poll_policy"] if mode == "qd4310" else "fixed_wait",
+        "poll_skipped_slots": 0,
         "direction": str(config.get("direction", "cw")).lower(),
         "rpm": float(config["rpm"]),
         "frame_angle_deg": frame_angle_deg,
@@ -797,6 +839,8 @@ def get_gimbal_scan_status():
         "direction": gimbal_scan["direction"],
         "rpm": gimbal_scan["rpm"],
         "mode": gimbal_scan["config"].get("mode"),
+        "poll_policy": gimbal_scan["poll_policy"],
+        "poll_skipped_slots": gimbal_scan["poll_skipped_slots"],
         "port_configured": bool(gimbal_scan["config"].get("qd4310_port")),
         "frame_angle_deg": gimbal_scan["frame_angle_deg"],
         "motor_angle_deg": gimbal_scan["motor_angle_deg"] if angle_fresh else None,
@@ -875,10 +919,10 @@ def start_pointcloud_recording(registration=None):
         })
         configure_live_scan(config)
         gimbal_scan["config"] = config
-    if snapshot["enabled"] and live_scan_assembler is not None:
-        snapshot.update(time_basis=live_scan_assembler.time_basis,
-                        experimental_frame_period_ms=live_scan_assembler.experimental_frame_period_ms,
-                        rf_time_calibrated=False)
+    assembler = live_scan_assembler
+    if snapshot["enabled"] and assembler is not None:
+        snapshot.update(assembler.clock_metadata(),
+                        experimental_frame_period_ms=assembler.experimental_frame_period_ms)
     out_path = pointcloud_recorder.start(runtime_state["active_config"], registration=snapshot)
     _sync_recording_status()
     logger.info(f"📝 点云记录已开启: {out_path}")
@@ -898,7 +942,8 @@ def record_pointcloud_frame(frame, raw_packet=None):
 def _make_live_scan_assembler(config):
     """Validate registration calibration and build an inactive assembler."""
     period = None
-    if _experimental_frame_clock_enabled():
+    clock_mode = config.get("registration_clock_mode")
+    if _uses_frame_counter_clock(config):
         try:
             if runtime_state.get("config_apply_failed"):
                 raise ValueError("the last CFG apply failed and radar cadence is unknown")
@@ -920,11 +965,19 @@ def _make_live_scan_assembler(config):
         max_span_deg=float(config["registration_max_span_deg"]),
         stale_after_s=float(config["registration_stale_after_s"]),
         experimental_frame_period_ms=period,
+        clock_mode=clock_mode,
+        rf_latency_s=float(config.get("registration_rf_latency_s", 0.0)),
+        rf_time_calibrated=config.get("registration_rf_time_calibrated", False),
     )
 
 
 def _experimental_frame_clock_enabled():
     return os.environ.get("RADAR_EXPERIMENTAL_FRAME_CLOCK") == "1"
+
+
+def _uses_frame_counter_clock(config):
+    mode = config.get("registration_clock_mode")
+    return mode == FRAME_COUNTER_CLOCK or (mode is None and _experimental_frame_clock_enabled())
 
 
 def configure_live_scan(config):
@@ -973,6 +1026,7 @@ def get_live_scan_snapshot():
         return {
             "state": "disabled", "points": [], "registered_frames": 0,
             "pending_frames": 0, "rejected_frames": {},
+            "time_basis": HOST_PARSE_CLOCK, "rf_latency_s": 0.0,
             "rf_time_calibrated": False, "pose_compensated": False,
         }
     snapshot = assembler.snapshot(now_monotonic_s=time.monotonic())
@@ -986,8 +1040,8 @@ def get_live_profile_delta(generation, after_seq):
         return {
             "state": "disabled", "generation": None, "oldest_seq": 0,
             "latest_seq": 0, "has_more": False, "truncated": False,
-            "spokes": [], "time_basis": "host_packet_parse_monotonic",
-            "rf_time_calibrated": False,
+            "spokes": [], "time_basis": HOST_PARSE_CLOCK,
+            "rf_latency_s": 0.0, "rf_time_calibrated": False,
         }
     return assembler.profile_delta(generation, after_seq)
 
@@ -1477,12 +1531,13 @@ async def handle_client(websocket):
                         await websocket.send(json.dumps(result))
                     
                     elif ctype == "apply_config":
-                        if _experimental_frame_clock_enabled() and (
+                        frame_counter_clock = _uses_frame_counter_clock(gimbal_scan.get("config", {}))
+                        if frame_counter_clock and (
                                 gimbal_scan["enabled"] or pointcloud_recorder.status()["enabled"]):
                             result = {"success": False, "message":
                                       "Stop motor scan and recording before applying CFG with experimental frame clock"}
                         else:
-                            if _experimental_frame_clock_enabled():
+                            if frame_counter_clock:
                                 configure_live_scan(None)
                             result = config_manager.apply(
                                 cmd.get("filename"), cmd.get("content"), runtime_state["cfg_port"], send_config_to_radar
@@ -1665,6 +1720,8 @@ async def handle_client(websocket):
                             "direction": gimbal_scan["direction"],
                             "rpm": gimbal_scan["rpm"],
                             "mode": gimbal_scan["config"].get("mode"),
+                            "poll_policy": gimbal_scan["poll_policy"],
+                            "poll_skipped_slots": gimbal_scan["poll_skipped_slots"],
                             "port_configured": bool(gimbal_scan["config"].get("qd4310_port")),
                             "frame_angle_deg": gimbal_scan["frame_angle_deg"],
                             "points": gimbal_scan["combined_points"],

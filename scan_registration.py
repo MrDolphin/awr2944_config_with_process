@@ -7,9 +7,70 @@ remains provisional until device/host latency is measured in the field.
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 import math
 from typing import Any, Mapping
+
+
+HOST_PARSE_CLOCK = "host_packet_parse_monotonic"
+FRAME_COUNTER_CLOCK = "frame_counter_x_cfg_period_estimate_only"
+DEVICE_CPU_CLOCK = "device_cpu_cycles_linear_regression"
+
+
+class DeviceCycleClock:
+    """Map one device clock epoch into host monotonic time using recent packets."""
+
+    def __init__(self) -> None:
+        self._samples: deque[tuple[int, float]] = deque(maxlen=64)
+        self._last_cycles = 0
+        self._fit: tuple[int, float, float] | None = None
+
+    def _start_epoch(self, cycles: int, host_time: float) -> None:
+        self._samples.clear()
+        self._samples.append((0, host_time))
+        self._last_cycles = cycles
+        self._fit = None
+
+    def observe(self, cycles: Any, host_time: float) -> tuple[float | None, str | None]:
+        if type(cycles) is not int or not 0 <= cycles < 2**32:
+            return None, "invalid_device_clock_counter"
+        if not self._samples:
+            self._start_epoch(cycles, host_time)
+            return host_time, None
+
+        step = (cycles - self._last_cycles) % 2**32
+        if step == 0:
+            return None, "duplicate_device_clock_counter"
+        unwrapped = self._samples[-1][0] + step
+        if self._fit is not None:
+            origin, intercept, slope = self._fit
+            predicted = intercept + slope * (unwrapped - origin)
+        else:
+            predicted = host_time
+        if step > 2**31 or abs(predicted - host_time) > 0.1:
+            self._start_epoch(cycles, host_time)
+            return host_time, "device_clock_reset"
+
+        self._last_cycles = cycles
+        self._samples.append((unwrapped, host_time))
+        origin, host_origin = self._samples[0]
+        if unwrapped == origin:
+            return host_time, None
+        x_mean = sum(count - origin for count, _ in self._samples) / len(self._samples)
+        y_mean = math.fsum(stamp - host_origin for _, stamp in self._samples) / len(self._samples)
+        variance = covariance = 0.0
+        for count, stamp in self._samples:
+            dx = (count - origin) - x_mean
+            variance += dx * dx
+            covariance += dx * ((stamp - host_origin) - y_mean)
+        slope = covariance / variance
+        if slope <= 0:
+            self._start_epoch(cycles, host_time)
+            return host_time, "device_clock_reset"
+        intercept = host_origin + (y_mean - slope * x_mean)
+        self._fit = (origin, intercept, slope)
+        return intercept + slope * (unwrapped - origin), None
 
 
 @dataclass(frozen=True)
@@ -33,7 +94,7 @@ class Registration:
     yaw_deg: float | None = None
     sample_gap_s: float | None = None
     angular_span_deg: float | None = None
-    time_basis: str = "host_packet_parse_monotonic"
+    time_basis: str = HOST_PARSE_CLOCK
 
 
 class EncoderDirectionVerifier:

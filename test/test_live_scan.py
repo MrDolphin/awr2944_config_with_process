@@ -24,6 +24,80 @@ def frame(number, when, point=None):
 
 
 class LiveScanAssemblerTests(unittest.TestCase):
+    def test_rf_latency_uses_older_brackets_in_each_clock_mode(self):
+        for mode, period in (("host_packet_parse_monotonic", None),
+                             ("frame_counter_x_cfg_period_estimate_only", 20),
+                             ("device_cpu_cycles_linear_regression", None)):
+            with self.subTest(mode=mode):
+                scan = LiveScanAssembler(
+                    direction=1, zero_deg=0, mounting_yaw_deg=0, mounting_roll_deg=0,
+                    clock_mode=mode, experimental_frame_period_ms=period,
+                    rf_latency_s=0.06, rf_time_calibrated=True,
+                )
+                for n in range(6):
+                    scan.add_motor_sample(sample(1 + n * 0.02, n * 3))
+                scan.add_frame(dict(frame(100, 1.09), device_time_cpu_cycles=1000,
+                                    range_profile=[12]))
+                event, = scan.drain_events()
+                self.assertEqual(event["status"], "registered")
+                self.assertAlmostEqual(event["registration_monotonic_s"], 1.03)
+                self.assertAlmostEqual(event["yaw_deg"], 4.5)
+                self.assertEqual(event["before_sample_midpoint_s"], 1.02)
+                delta = scan.profile_delta(None, 0)
+                for payload in (event, delta, delta["spokes"][0],
+                                scan.snapshot(now_monotonic_s=1.1)):
+                    self.assertEqual(payload["time_basis"], mode)
+                    self.assertEqual(payload["rf_latency_s"], 0.06)
+                    self.assertIs(payload["rf_time_calibrated"], True)
+
+    def test_explicit_clock_selection_and_latency_validation(self):
+        options = dict(direction=1, zero_deg=0, mounting_yaw_deg=0, mounting_roll_deg=0)
+        scan = LiveScanAssembler(**options, clock_mode="host_packet_parse_monotonic",
+                                 experimental_frame_period_ms=10)
+        self.assertEqual(scan.time_basis, "host_packet_parse_monotonic")
+        for clock in ("bad", "frame_counter_x_cfg_period_estimate_only"):
+            with self.subTest(clock=clock), self.assertRaises(ValueError):
+                LiveScanAssembler(**options, clock_mode=clock)
+        for latency in (-0.1, math.inf, math.nan):
+            with self.subTest(latency=latency), self.assertRaises(ValueError):
+                LiveScanAssembler(**options, rf_latency_s=latency)
+
+    def test_latency_corrected_frame_can_use_a_bracket_across_turn_reporting_boundary(self):
+        scan = LiveScanAssembler(direction=1, zero_deg=0, mounting_yaw_deg=0,
+                                 mounting_roll_deg=0, rf_latency_s=0.06)
+        for n in range(62):
+            scan.add_motor_sample(sample(1 + n * 0.02, n * 6 % 360))
+        scan.add_frame(dict(frame(100, 2.23), range_profile=[12]))
+        event, = scan.drain_events()
+        self.assertEqual(event["status"], "registered")
+        self.assertAlmostEqual(event["yaw_deg"], 351)
+
+    def test_device_clock_rejects_duplicate_and_rebuilds_after_epoch_reset(self):
+        scan = LiveScanAssembler(
+            direction=1, zero_deg=0, mounting_yaw_deg=0, mounting_roll_deg=0,
+            clock_mode="device_cpu_cycles_linear_regression",
+        )
+        scan.add_motor_sample(sample(1.00, 0))
+        scan.add_motor_sample(sample(1.02, 4))
+        for number, stamp, cycles in ((1, 1.01, 2**32 - 10), (2, 1.03, 10),
+                                      (3, 1.04, 10), (4, 1.045, 2**32),
+                                      (5, 1.05, 5)):
+            scan.add_frame(dict(frame(number, stamp), device_time_cpu_cycles=cycles,
+                                range_profile=[13]))
+        self.assertEqual(scan.snapshot(now_monotonic_s=1.05)["coverage"]["observed_travel_deg"], 0)
+        scan.add_motor_sample(sample(1.06, 8))
+        events = {row["frame_num"]: row for row in scan.drain_events()}
+        self.assertEqual({num: row["status"] for num, row in events.items()},
+                         {1: "registered", 2: "device_clock_reset",
+                          3: "duplicate_device_clock_counter", 4: "invalid_device_clock_counter",
+                          5: "registered"})
+        reset, = scan.drain_map_resets()
+        self.assertEqual(reset["reason"], "device_clock_reset")
+        self.assertEqual(reset["trigger_frame_num"], 5)
+        self.assertAlmostEqual(events[5]["registration_monotonic_s"], 1.05)
+        self.assertEqual([spoke["frame_num"] for spoke in scan.profile_delta(None, 0)["spokes"]],
+                         [5])
+
     def test_short_bad_interval_preserves_map_and_ages_out_old_spokes(self):
         for period in (None, 10):
             with self.subTest(period=period):

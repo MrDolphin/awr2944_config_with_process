@@ -317,6 +317,72 @@ class Qd4310ServerModeTests(unittest.TestCase):
         finally:
             self._restore_modules(previous_serial, previous_websockets)
 
+    def test_poll_policy_defaults_to_fixed_and_can_be_explicitly_selected(self):
+        server, previous_serial, previous_websockets = self._import_server()
+        self.addCleanup(self._restore_modules, previous_serial, previous_websockets)
+        server.gimbal_scan["config"]["qd4310_port"] = "fixture"
+        self.assertEqual(server.get_gimbal_scan_status()["poll_policy"], "fixed_wait")
+        with patch.dict(server.os.environ, {"RADAR_QD4310_POLL_POLICY": "invalid"}), \
+                patch.object(server.threading, "Thread") as thread:
+            ok, message = server.start_gimbal_scan({"mode": "qd4310", "rpm": 30})
+            self.assertFalse(ok)
+            self.assertIn("qd4310_poll_policy", message)
+            thread.assert_not_called()
+        with patch.dict(server.os.environ, {"RADAR_QD4310_POLL_POLICY": "deadline"}), \
+                patch.object(server.threading, "Thread"):
+            self.assertTrue(server.start_gimbal_scan({"mode": "qd4310", "rpm": 30})[0])
+        self.assertEqual(server.get_gimbal_scan_status()["poll_policy"], "deadline")
+        server.gimbal_scan["enabled"] = False
+        with patch.dict(server.os.environ, {"RADAR_QD4310_POLL_POLICY": "deadline"}), \
+                patch.object(server.threading, "Thread"):
+            self.assertTrue(server.start_gimbal_scan({
+                "mode": "qd4310", "rpm": 30, "qd4310_poll_policy": "fixed_wait",
+            })[0])
+        self.assertEqual(server.get_gimbal_scan_status()["poll_policy"], "fixed_wait")
+
+    def test_worker_waits_on_the_grid_and_uses_updated_speed(self):
+        server, previous_serial, previous_websockets = self._import_server()
+        self.addCleanup(self._restore_modules, previous_serial, previous_websockets)
+        for policy, registration, expected in (
+            ("deadline", True, [0.009, 0.008722222]),
+            ("fixed_wait", True, [0.02, 0.02]),
+            ("deadline", False, [0.2, 0.2]),
+        ):
+            with self.subTest(policy=policy, registration=registration):
+                config = dict(server.gimbal_scan["config"], mode="qd4310", rpm=30,
+                              qd4310_port="fixture", qd4310_poll_policy=policy,
+                              live_registration_enabled=registration)
+                clock_ns = 0
+                waits = []
+                stop = threading.Event()
+
+                def read_status():
+                    nonlocal clock_ns
+                    clock_ns += (31 if not waits else 1) * 1_000_000
+                    if waits:
+                        self.assertTrue(server.set_qd4310_speed(120)[0])
+                    return None
+
+                def wait(seconds):
+                    nonlocal clock_ns
+                    waits.append(seconds)
+                    clock_ns += round(seconds * 1e9)
+                    if len(waits) == 2:
+                        stop.set()
+
+                motor = types.SimpleNamespace(start=lambda *_: None, stop=lambda: None,
+                                              set_speed=lambda *_: None, read_status_timed=read_status)
+                server.gimbal_scan.update(enabled=True, config=config, rpm=30)
+                with patch.object(server, "Qd4310Motor", return_value=motor), \
+                        patch.object(server.time, "monotonic_ns", side_effect=lambda: clock_ns), \
+                        patch.object(stop, "wait", side_effect=wait):
+                    server.qd4310_scan_loop(config, stop)
+                self.assertEqual(len(waits), 2)
+                for actual, target in zip(waits, expected):
+                    self.assertAlmostEqual(actual, target, places=9)
+                self.assertEqual(server.get_gimbal_scan_status()["poll_skipped_slots"],
+                                 int(policy == "deadline" and registration))
+
     def test_qdrive_direction_is_explicit_and_cannot_reverse_while_running(self):
         server, previous_serial, previous_websockets = self._import_server()
         try:

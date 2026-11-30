@@ -8,7 +8,7 @@ import math
 from pathlib import Path
 from statistics import median
 
-from qd4310_motor import next_status_poll
+from qd4310_motor import next_status_poll, status_poll_period_ns
 from tools.replay_scan_timebases import compare_live_turns
 
 
@@ -63,7 +63,7 @@ def simulate_case(rpm: int, policy: str, scenario: str) -> dict:
         raise ValueError("unknown simulation speed, policy, or scenario")
     angular_budget_ns = MAX_SPAN_DEG * NS_PER_S / (rpm * 6)
     period = (FIXED_WAIT_NS if policy == "fixed_wait"
-              else min(FIXED_WAIT_NS, math.floor(0.7 * angular_budget_ns)))
+              else status_poll_period_ns(rpm, max_span_deg=MAX_SPAN_DEG))
     start = last_telemetry_ns = 0
     queries = timeouts = overruns = skipped_slots = censored = 0
     watchdog_at = None

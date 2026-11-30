@@ -14,7 +14,10 @@ import threading
 import uuid
 from typing import Any, Mapping
 
-from scan_registration import AngleSample, estimate_frame_yaw, register_points
+from scan_registration import (
+    DEVICE_CPU_CLOCK, FRAME_COUNTER_CLOCK, HOST_PARSE_CLOCK,
+    AngleSample, DeviceCycleClock, estimate_frame_yaw, register_points,
+)
 
 
 class LiveScanAssembler:
@@ -39,6 +42,9 @@ class LiveScanAssembler:
         max_profile_spokes: int = 1024,
         max_event_backlog: int = 2048,
         experimental_frame_period_ms: float | None = None,
+        rf_latency_s: float = 0.0,
+        rf_time_calibrated: bool = False,
+        clock_mode: str | None = None,
     ) -> None:
         if direction not in (-1, 1):
             raise ValueError("direction must be +1 or -1")
@@ -76,11 +82,33 @@ class LiveScanAssembler:
         if experimental_frame_period_ms is not None and (
                 not math.isfinite(experimental_frame_period_ms) or experimental_frame_period_ms <= 0):
             raise ValueError("experimental frame period must be positive and finite")
-        self.experimental_frame_period_ms = experimental_frame_period_ms
-        self.time_basis = ("frame_counter_x_cfg_period_estimate_only"
-                           if experimental_frame_period_ms is not None else "host_packet_parse_monotonic")
+        if (type(rf_latency_s) not in (int, float)
+                or not math.isfinite(rf_latency_s) or rf_latency_s < 0):
+            raise ValueError("rf_latency_s must be finite and nonnegative")
+        if type(rf_time_calibrated) is not bool:
+            raise ValueError("rf_time_calibrated must be a boolean")
+        if clock_mode is None:
+            clock_mode = FRAME_COUNTER_CLOCK if experimental_frame_period_ms is not None else HOST_PARSE_CLOCK
+        if clock_mode not in (HOST_PARSE_CLOCK, FRAME_COUNTER_CLOCK, DEVICE_CPU_CLOCK):
+            raise ValueError(f"unsupported registration clock_mode: {clock_mode!r}")
+        if clock_mode == FRAME_COUNTER_CLOCK and experimental_frame_period_ms is None:
+            raise ValueError("frame counter clock requires experimental_frame_period_ms")
+        self.experimental_frame_period_ms = (
+            experimental_frame_period_ms if clock_mode == FRAME_COUNTER_CLOCK else None
+        )
+        self.time_basis = clock_mode
+        self._rf_latency_s = float(rf_latency_s)
+        self._rf_time_calibrated = rf_time_calibrated
+        self._uses_clock_brackets = self._rf_latency_s > 0 or self.time_basis != HOST_PARSE_CLOCK
         self._lock = threading.RLock()
         self.reset()
+
+    def clock_metadata(self) -> dict[str, Any]:
+        return {
+            "time_basis": self.time_basis,
+            "rf_latency_s": self._rf_latency_s,
+            "rf_time_calibrated": self._rf_time_calibrated,
+        }
 
     def reset(self) -> None:
         with self._lock:
@@ -91,6 +119,7 @@ class LiveScanAssembler:
             self._clock_last_number = None
             self._clock_offset_frames = 0
             self._clock_closed_turn_s = None
+            self._device_clock = DeviceCycleClock() if self.time_basis == DEVICE_CPU_CLOCK else None
             self._registered: deque[tuple[float, list[dict[str, Any]]]] = deque()
             self._profiles: deque[tuple[float, dict[str, Any]]] = deque()
             self._profile_generation = uuid.uuid4().hex
@@ -168,9 +197,8 @@ class LiveScanAssembler:
             "raw_frame_missing": self._turn_raw_missing,
             "tlv2_missing": self._turn_tlv2_missing,
             "registration_rejected": dict(self._turn_rejected),
-            "time_basis": self.time_basis,
+            **self.clock_metadata(),
             "experimental_frame_period_ms": self.experimental_frame_period_ms,
-            "rf_time_calibrated": False,
         }
         self._reset_turn_diagnostics()
 
@@ -221,9 +249,20 @@ class LiveScanAssembler:
                                       "undetermined" if causes else "unobserved")
         return evidence
 
-    def _clear_map(self, reason: str, stamp: float, *, trigger_frame_num: int | None = None) -> None:
+    def _clear_map(self, reason: str, stamp: float, *, trigger_frame_num: int | None = None,
+                   keep_encoder_history: bool = False) -> None:
         previous_generation = self._profile_generation
-        self._clock_brackets.clear()
+        if keep_encoder_history:
+            # A radar clock reset leaves measured encoder slots valid. Rebase
+            # their progress so the new map starts at zero travel.
+            self._clock_brackets = deque(
+                ((before, after, progress - self._cumulative_angle_deg)
+                 for before, after, progress in self._clock_brackets),
+                maxlen=self._clock_brackets.maxlen,
+            )
+        else:
+            self._clock_brackets.clear()
+        self._cumulative_angle_deg = 0.0
         self._clock_closed_turn_s = None
         self._registered.clear()
         self._profiles.clear()
@@ -235,11 +274,10 @@ class LiveScanAssembler:
             "trigger_frame_num": trigger_frame_num,
             "last_seen_frame_num": self._last_seen_frame_num,
             "previous_generation": previous_generation, "generation": self._profile_generation,
-            "time_basis": self.time_basis,
+            **self.clock_metadata(),
         }
         self._map_resets.append(self._last_map_reset)
         self._map_points_count = 0
-        self._cumulative_angle_deg = 0.0
         self._last_yaw_deg = None
         self._discontinuity_reason = reason
         self._map_truncated = False
@@ -258,9 +296,39 @@ class LiveScanAssembler:
             if self._registered or self._profiles:
                 self._clear_map(reason, now_monotonic_s)
 
+    def _reject_frame_clock(self, payload: dict[str, Any], reason: str) -> None:
+        self._rejected[reason] += 1
+        self._last_frame_status = reason
+        self._append_event(self._event(payload, reason))
+
+    def _reset_frame_clock(self, reason: str, host_time: float, payload: dict[str, Any]) -> None:
+        number = payload.get("frame_num")
+        self._clear_map(reason, host_time, trigger_frame_num=number if type(number) is int else None,
+                        keep_encoder_history=(reason == "device_clock_reset" or self._rf_latency_s > 0))
+        self._latest_complete_turn = None
+        while self._pending:
+            self._reject_frame_clock(self._pending.popleft(), reason)
+
     def _apply_frame_clock(self, payload: dict[str, Any], host_time: float) -> bool:
-        if self.experimental_frame_period_ms is None:
+        if self._device_clock is not None:
+            estimated, reason = self._device_clock.observe(payload.get("device_time_cpu_cycles"), host_time)
+            if estimated is None:
+                self._reject_frame_clock(payload, reason)
+                return False
+            if reason == "device_clock_reset":
+                self._reset_frame_clock(reason, host_time, payload)
+        elif self.experimental_frame_period_ms is not None:
+            estimated = self._frame_counter_time(payload, host_time)
+            if estimated is None:
+                return False
+        elif self._rf_latency_s == 0:
             return True
+        else:
+            estimated = host_time
+        payload["registration_monotonic_s"] = estimated - self._rf_latency_s
+        return True
+
+    def _frame_counter_time(self, payload: dict[str, Any], host_time: float) -> float | None:
         number = payload.get("frame_num")
         if type(number) is not int or not 0 <= number < 2**32:
             reason = "invalid_frame_clock_counter"
@@ -269,10 +337,8 @@ class LiveScanAssembler:
         else:
             reason = None
         if reason is not None:
-            self._rejected[reason] += 1
-            self._last_frame_status = reason
-            self._append_event(self._event(payload, reason))
-            return False
+            self._reject_frame_clock(payload, reason)
+            return None
 
         estimated = host_time
         offset = 0
@@ -282,17 +348,12 @@ class LiveScanAssembler:
             estimated = self._clock_anchor_s + offset * (self.experimental_frame_period_ms / 1000)
             # Do not let a bad epoch or changed cadence drift indefinitely.
             if step > 2**31 or abs(estimated - host_time) > 0.1:
-                self._clear_map("frame_clock_reset", host_time, trigger_frame_num=number)
-                self._latest_complete_turn = None
-                while self._pending:
-                    self._rejected["frame_clock_reset"] += 1
-                    self._append_event(self._event(self._pending.popleft(), "frame_clock_reset"))
+                self._reset_frame_clock("frame_clock_reset", host_time, payload)
                 offset, estimated = 0, host_time
         if offset == 0:
             self._clock_anchor_s = host_time
         self._clock_last_number, self._clock_offset_frames = number, offset
-        payload["registration_monotonic_s"] = estimated
-        return True
+        return estimated
 
     def _append_event(self, event: dict[str, Any]) -> None:
         if len(self._events) >= self._max_event_backlog:
@@ -339,8 +400,7 @@ class LiveScanAssembler:
                 "has_more": latest_seq < newest_seq,
                 "truncated": truncated,
                 "spokes": batch,
-                "time_basis": self.time_basis,
-                "rf_time_calibrated": False,
+                **self.clock_metadata(),
             }
 
     @staticmethod
@@ -386,7 +446,7 @@ class LiveScanAssembler:
                         travel = span
                 if travel is not None:
                     self._cumulative_angle_deg += travel
-                    if self.experimental_frame_period_ms is not None:
+                    if self._uses_clock_brackets:
                         self._clock_brackets.append((before, measured, self._cumulative_angle_deg))
                     self._trim_measured_revolution()
                 else:
@@ -501,16 +561,14 @@ class LiveScanAssembler:
             "registration_mounting_roll_deg": self._mounting_roll_deg,
             **self._quality,
             "stale_after_s": self._stale_after_s,
-            "time_basis": self.time_basis,
-            "rf_time_calibrated": False,
+            **self.clock_metadata(),
             "pose_compensated": False,
         }
 
     def _process_pending(self) -> None:
         if len(self._samples) < 2:
             return
-        experimental = self.experimental_frame_period_ms is not None
-        if experimental and not self._clock_brackets:
+        if self._uses_clock_brackets and not self._clock_brackets:
             return
         latest_before, latest_after = self._samples
         remaining: deque[dict[str, Any]] = deque()
@@ -518,7 +576,8 @@ class LiveScanAssembler:
             frame = self._pending.popleft()
             host_time = float(frame["host_monotonic_s"])
             frame_time = frame.get("registration_monotonic_s", host_time)
-            if experimental and self._clock_closed_turn_s is not None and frame_time <= self._clock_closed_turn_s:
+            if (self.experimental_frame_period_ms is not None and self._rf_latency_s == 0
+                    and self._clock_closed_turn_s is not None and frame_time <= self._clock_closed_turn_s):
                 reason = "frame_clock_previous_turn"
                 self._last_frame_status = reason
                 self._rejected[reason] += 1
@@ -528,7 +587,7 @@ class LiveScanAssembler:
                 remaining.append(frame)
                 continue
             before, after, progress_at_after = latest_before, latest_after, self._cumulative_angle_deg
-            if experimental:
+            if self._uses_clock_brackets:
                 before, after, progress_at_after = next(
                     (bracket for bracket in reversed(self._clock_brackets)
                      if bracket[0].midpoint_s <= frame_time <= bracket[1].midpoint_s),
@@ -575,7 +634,7 @@ class LiveScanAssembler:
                     "registration_monotonic_s": frame_time,
                     "range_profile": profile,
                     "range_profile_bin_size_m": bin_size,
-                    "rf_time_calibrated": False,
+                    **self.clock_metadata(),
                 }))
                 self._turn_spokes.append((float(registration.yaw_deg),
                                           int(frame.get("frame_num", -1)), host_time))
@@ -641,9 +700,8 @@ class LiveScanAssembler:
                     None if self._last_sample_midpoint_s is None
                     else round(max(0.0, now - self._last_sample_midpoint_s) * 1000)
                 ),
-                "rf_time_calibrated": False,
+                **self.clock_metadata(),
                 "pose_compensated": False,
-                "time_basis": self.time_basis,
                 "experimental_frame_period_ms": self.experimental_frame_period_ms,
                 "azimuth_source": "qd4310_usb_status_interpolated",
             }

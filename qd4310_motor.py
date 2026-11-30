@@ -13,6 +13,31 @@ MIN_RPM = 0.1
 MAX_RPM = 130.0
 
 
+def status_poll_period_ns(
+    rpm: float, *, max_span_deg: float = 10.0, max_period_ms: float = 20.0,
+    min_period_ms: float = 2.0, safety_factor: float = 0.7,
+) -> int:
+    """Return a bounded poll period for the commanded speed and angle budget."""
+    limits = (rpm, max_span_deg, max_period_ms, min_period_ms, safety_factor)
+    try:
+        valid = all(type(value) in (int, float) and math.isfinite(value) for value in limits)
+    except OverflowError:
+        valid = False
+    if not valid:
+        raise ValueError("status poll speed and limits must be finite numbers")
+    rpm = validate_rpm(rpm)
+    if not 0 < max_span_deg < 180 or not 0 < safety_factor <= 1:
+        raise ValueError("status poll max_span_deg must be in (0, 180) and safety_factor in (0, 1]")
+    if not 0 < min_period_ms <= max_period_ms or not math.isfinite(max_period_ms * 1e6):
+        raise ValueError("status poll periods must be positive, finite and ordered")
+    min_period_ns = math.ceil(min_period_ms * 1e6)
+    max_period_ns = math.floor(max_period_ms * 1e6)
+    if min_period_ms < 1e-6 or min_period_ns > max_period_ns:
+        raise ValueError("status poll period bounds must allow a period of at least one nanosecond")
+    angular_budget_ns = max_span_deg * 1e9 / (rpm * 6.0)
+    return min(max_period_ns, max(min_period_ns, math.floor(safety_factor * angular_budget_ns)))
+
+
 def next_status_poll(start_ns: int, completed_ns: int, period_ns: int) -> tuple[int, int]:
     """Return the next grid slot and number of skipped slots, without catch-up.
 

@@ -148,7 +148,7 @@ class RadarSerialIntegrationTests(unittest.TestCase):
             0, frame_num, 1234, object_count, tlv_count, 0,
         ) + payload
 
-    def run_stream(self, *chunks):
+    def run_stream(self, *chunks, forward_live=False):
         server = importlib.import_module("radar_server")
         stop_event = threading.Event()
         pending = list(chunks)
@@ -176,7 +176,8 @@ class RadarSerialIntegrationTests(unittest.TestCase):
             patch.object(server.serial, "Serial", return_value=FakeSerial()),
             patch.object(server, "radar_health", monitor),
             patch.object(server, "latest_radar_frame", initial),
-            patch.object(server, "add_live_radar_frame") as live,
+            patch.object(server, "add_live_radar_frame",
+                         wraps=server.add_live_radar_frame if forward_live else None) as live,
             patch.object(server, "record_pointcloud_frame") as points,
             patch.object(server, "record_radar_camera_frame") as camera,
             patch.object(server.logger, "disabled", True),
@@ -197,6 +198,38 @@ class RadarSerialIntegrationTests(unittest.TestCase):
         self.assertEqual(frame["device_time_cpu_cycles"], 1234)
         self.assertEqual(frame["detected_object_count"], 0)
         self.assertEqual(frame["points"], [])
+
+    def test_packet_cpu_cycles_and_rf_settings_reach_live_recording_and_spokes(self):
+        server = importlib.import_module("radar_server")
+        mode = "device_cpu_cycles_linear_regression"
+        options = dict(server.gimbal_scan["config"], live_registration_enabled=True,
+                       registration_clock_mode=mode, registration_rf_latency_s=0.055,
+                       registration_rf_time_calibrated=True)
+        stamp = server.time.monotonic()
+        payload = struct.pack("<II2H", 2, 4, 10, 20)
+        with patch.object(server, "live_scan_assembler", None), \
+                patch.object(server.pointcloud_recorder, "record_registration_event") as record, \
+                patch.object(server.pointcloud_recorder, "start", return_value="fixture") as start, \
+                patch.object(server.logger, "disabled", True):
+            server.configure_live_scan(options)
+            for seconds, angle in ((-0.08, 1), (-0.04, 4), (-0.02, 6)):
+                server.add_live_motor_sample(dict(query_started_monotonic_s=stamp + seconds,
+                                                  query_completed_monotonic_s=stamp + seconds,
+                                                  angle_deg=angle))
+            frame, *_ = self.run_stream(self.packet(42, payload, tlv_count=1), forward_live=True)
+            self.assertEqual(frame["device_time_cpu_cycles"], 1234)
+            event = record.call_args.args[0]
+            self.assertEqual(event["status"], "registered")
+            self.assertAlmostEqual(event["registration_monotonic_s"],
+                                   frame["host_monotonic_s"] - 0.055)
+            profile, = server.get_live_profile_delta(None, 0)["spokes"]
+            with patch.dict(server.gimbal_scan, {"config": options}):
+                server.start_pointcloud_recording()
+            for row in (event, profile, server.get_live_scan_snapshot(),
+                        start.call_args.kwargs["registration"]):
+                self.assertEqual(row["time_basis"], mode)
+                self.assertEqual(row["rf_latency_s"], 0.055)
+                self.assertIs(row["rf_time_calibrated"], True)
 
     def test_parser_rejects_invalid_packet_headers(self):
         server = importlib.import_module("radar_server")

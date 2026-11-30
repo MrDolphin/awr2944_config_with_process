@@ -4,6 +4,25 @@ import qd4310_motor
 
 
 class PollDeadlineTests(unittest.TestCase):
+    def test_adaptive_period_floors_the_budget_and_clamps_to_limits(self):
+        period = qd4310_motor.status_poll_period_ns
+        self.assertEqual(period(30), 20_000_000)
+        self.assertEqual(period(120), 9_722_222)
+        self.assertEqual(period(130, max_span_deg=0.01), 2_000_000)
+        self.assertEqual(period(120, max_span_deg=6, safety_factor=1), 8_333_333)
+
+    def test_adaptive_period_rejects_invalid_limits_and_speed(self):
+        period = qd4310_motor.status_poll_period_ns
+        for rpm in (0, -30, 131, float("nan"), float("inf"), True):
+            with self.subTest(rpm=rpm), self.assertRaises(ValueError):
+                period(rpm)
+        for options in ({"max_span_deg": 0}, {"max_span_deg": 180},
+                        {"min_period_ms": 0.0000001}, {"min_period_ms": 21},
+                        {"max_period_ms": float("inf")}, {"safety_factor": 1.01},
+                        {"safety_factor": 0}, {"max_period_ms": -1}):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                period(30, **options)
+
     def test_exact_boundary_does_not_skip_or_start_a_burst(self):
         decide = getattr(qd4310_motor, "next_status_poll", None)
         self.assertIsNotNone(decide, "pure status-poll decision is missing")
