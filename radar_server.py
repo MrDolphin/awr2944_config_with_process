@@ -21,6 +21,7 @@ from profile_stream import (
     HEADER as RPF1_HEADER, MAX_FEED_BYTES, RECORD as RPF1_RECORD,
     ProfileDecoder, StreamFormatError, sample_to_radar_frame,
 )
+from radar_config_github import GitHubConfigUploader
 from radar_control import RadarConfigManager
 from radar_health import RadarHealthMonitor
 from radar_replay import CaptureAccessError, CaptureCatalog
@@ -97,7 +98,14 @@ sensor_pose_history = SensorPoseHistory()
 active_camera_calibration = None
 active_calibration_id = None
 capture_catalog = CaptureCatalog(capture_root)
-config_manager = RadarConfigManager(Path(config_dir) / "Config")
+config_manager = RadarConfigManager(
+    Path(config_dir) / "Config",
+    GitHubConfigUploader(
+        os.getenv("RADAR_CFG_GITHUB_REPOSITORY", ""),
+        os.getenv("RADAR_CFG_GITHUB_BRANCH", ""),
+        os.getenv("RADAR_CFG_GITHUB_TOKEN", ""),
+    ),
+)
 radar_health = RadarHealthMonitor()
 live_scan_assembler = None
 
@@ -1688,10 +1696,17 @@ class TcpRpf1Source(RadarDataSource):
 async def handle_client(websocket):
     logger.info("📱 客户端已建立 Webhook 连接! 正在启动指令同步...")
     last_sent_frame = -1
+
+    async def upload_config(filename, revision):
+        # Leave the same connection free to receive stop and status commands.
+        result = await asyncio.to_thread(config_manager.upload, filename, revision)
+        result["type"] = "upload_config_status"
+        await websocket.send(json.dumps(result))
     
     # 创建一个监听任务用于接收前端发来的指令
     async def receive_commands():
         global ARGS  # 提取全局参数以便动态修改
+        upload_task = None
         try:
             async for message in websocket:
                 try:
@@ -1703,6 +1718,8 @@ async def handle_client(websocket):
                     if ctype == "list_configs":
                         result = config_manager.list_configs()
                         result["type"] = "config_list"
+                        result["active_filename"] = runtime_state["active_config"].get("name")
+                        result["github_destination"] = config_manager.github_destination
                         await websocket.send(json.dumps(result))
                     
                     elif ctype == "read_config":
@@ -1715,7 +1732,18 @@ async def handle_client(websocket):
                         result = config_manager.save(cmd.get("filename"), cmd.get("content"))
                         result["type"] = "save_status"
                         await websocket.send(json.dumps(result))
-                    
+
+                    elif ctype == "delete_config":
+                        result = config_manager.delete(
+                            cmd.get("filename"), cmd.get("revision"), runtime_state["active_config"].get("name")
+                        )
+                        result["type"] = "delete_config_status"
+                        await websocket.send(json.dumps(result))
+
+                    elif ctype == "upload_config":
+                        if upload_task is None or upload_task.done():
+                            upload_task = asyncio.create_task(upload_config(cmd.get("filename"), cmd.get("revision")))
+
                     elif ctype == "apply_config":
                         frame_counter_clock = _uses_frame_counter_clock(gimbal_scan.get("config", {}))
                         if frame_counter_clock and (
@@ -1859,6 +1887,9 @@ async def handle_client(websocket):
         finally:
             if gimbal_scan.get("owner") is websocket:
                 stop_gimbal_scan()
+            if upload_task is not None:
+                upload_task.cancel()
+                await asyncio.gather(upload_task, return_exceptions=True)
 
     # 创建一个推流任务
     async def stream_data():

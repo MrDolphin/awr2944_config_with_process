@@ -1221,6 +1221,23 @@
             font-size: 12px;
         }
 
+        .cfg-file-actions {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 5px 8px;
+            margin-top: 6px;
+        }
+
+        .cfg-file-actions button:disabled {
+            opacity: 0.5;
+            cursor: not-allowed;
+        }
+
+        .cfg-file-actions #deleteConfigBtn { color: #ffb2b2; }
+        #cfgFileStatus { font-size: 12px; overflow-wrap: anywhere; }
+        #cfgGithubLink { color: #7fdcff; margin-left: 6px; }
+
         #cfgPhysicsMetrics {
             display: grid;
             grid-template-columns: max-content 1fr;
@@ -1740,6 +1757,12 @@
                     <select id="configSelect" style="width: 100%;">
                         <option value="">-- 选择场景配置 --</option>
                     </select>
+                    <div class="cfg-file-actions">
+                        <button id="deleteConfigBtn" type="button" disabled>删除配置</button>
+                        <button id="uploadConfigBtn" type="button" disabled>上传到 GitHub</button>
+                        <span id="cfgFileStatus" role="status"></span>
+                        <a id="cfgGithubLink" target="_blank" rel="noopener noreferrer" hidden>查看 GitHub 文件</a>
+                    </div>
                 </div>
 
                 <!-- 参数页签切换 -->
@@ -5021,6 +5044,10 @@
         }
 
         function updateSystemHealth(status) {
+            if (status.active_config) {
+                activeConfigFilename = status.active_config.name || '';
+                updateConfigFileActions();
+            }
             const display = document.getElementById('healthDisplay');
             const labels = {
                 streaming: '数据流正常', waiting_for_frame: '等待雷达帧', stale: '数据帧超时', offline: '串口离线'
@@ -6916,6 +6943,10 @@
             };
 
             ws.onclose = () => {
+                configRevision = '';
+                configGithubDestination = '';
+                pendingConfigAction = '';
+                updateConfigFileActions();
                 intensityPpiState.generation = null;
                 intensityPpiState.spokes = [];
                 resetIntensityPpiTracks();
@@ -6956,6 +6987,32 @@
         // --- 配置管理交互逻辑 ---
         let activeConfigTab = 'form';
         let pendingSavedConfigName = localStorage.getItem('radar_last_config_name') || '';
+        let configRevision = '';
+        let configGithubDestination = '';
+        let activeConfigFilename = '';
+        let pendingConfigAction = '';
+
+        function updateConfigFileActions() {
+            const select = document.getElementById('configSelect');
+            const ready = ws?.readyState === WebSocket.OPEN && select.value && configRevision;
+            const running = !!select.value && select.value === activeConfigFilename;
+            const remove = document.getElementById('deleteConfigBtn');
+            const upload = document.getElementById('uploadConfigBtn');
+            select.disabled = pendingConfigAction === 'delete_config';
+            remove.disabled = !ready || !!pendingConfigAction || running;
+            remove.title = running ? '正在运行的配置受到保护' : '删除服务端保存的 CFG 文件';
+            upload.disabled = !ready || !!pendingConfigAction || !configGithubDestination;
+            upload.title = configGithubDestination ? `上传已保存的配置到 ${configGithubDestination}` : '服务端尚未配置 GitHub 上传';
+        }
+
+        function setConfigFileStatus(message, url) {
+            document.getElementById('cfgFileStatus').textContent = message;
+            const link = document.getElementById('cfgGithubLink');
+            const githubUrl = typeof url === 'string' && url.startsWith('https://github.com/');
+            link.hidden = !githubUrl;
+            if (githubUrl) link.href = url;
+            else link.removeAttribute('href');
+        }
 
         function saveLastConfig(filename, content) {
             if (filename) localStorage.setItem('radar_last_config_name', filename);
@@ -6989,13 +7046,16 @@
 
         function requestConfigContent(filename) {
             document.getElementById('configEditor').value = '';
+            configRevision = '';
+            updateConfigFileActions();
             resetCfgGuardrailOverride();
             refreshCfgPhysics('');
-            if (filename) ws.send(JSON.stringify({ type: 'read_config', filename }));
+            if (filename && ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'read_config', filename }));
         }
 
         document.getElementById('configSelect').addEventListener('change', (e) => {
             pendingSavedConfigName = '';
+            if (!pendingConfigAction) setConfigFileStatus('');
             requestConfigContent(e.target.value);
         });
 
@@ -7384,6 +7444,9 @@
 
             console.log("Config Response:", data.type);
             if (data.type === 'config_list') {
+                configGithubDestination = data.github_destination || '';
+                activeConfigFilename = data.active_filename || '';
+                configRevision = '';
                 select.innerHTML = '<option value="">-- 选择场景配置 --</option>';
                 if (data.files && data.files.length > 0) {
                     data.files.forEach(f => {
@@ -7392,7 +7455,7 @@
                         opt.innerText = f;
                         select.appendChild(opt);
                     });
-                    const lastConfigName = localStorage.getItem('radar_last_config_name') || pendingSavedConfigName;
+                    const lastConfigName = pendingSavedConfigName || localStorage.getItem('radar_last_config_name');
                     if (lastConfigName && data.files.includes(lastConfigName)) {
                         select.value = lastConfigName;
                         pendingSavedConfigName = lastConfigName;
@@ -7403,9 +7466,12 @@
                     resetCfgGuardrailOverride();
                     refreshCfgPhysics(editor.value);
                 }
+                updateConfigFileActions();
             } else if (data.type === 'config_content') {
                 if (data.filename !== select.value) return;
                 editor.value = data.content;
+                configRevision = data.revision || '';
+                updateConfigFileActions();
                 resetCfgGuardrailOverride();
                 saveLastConfig(data.filename, data.content);
                 parseCfgToForm(data.content);
@@ -7413,9 +7479,37 @@
                 alert("配置已成功保存！");
                 if (data.filename) pendingSavedConfigName = data.filename;
                 ws.send(JSON.stringify({ type: "list_configs" }));
+            } else if (data.type === 'delete_config_status') {
+                pendingConfigAction = '';
+                if (data.success) {
+                    if (localStorage.getItem('radar_last_config_name') === data.filename) {
+                        localStorage.removeItem('radar_last_config_name');
+                        localStorage.removeItem('radar_last_config_content');
+                    }
+                    if (pendingSavedConfigName === data.filename) pendingSavedConfigName = '';
+                    if (select.value === data.filename) {
+                        select.value = '';
+                        requestConfigContent('');
+                    }
+                    ws.send(JSON.stringify({ type: 'list_configs' }));
+                    setConfigFileStatus(`已删除 ${data.filename}`);
+                } else {
+                    setConfigFileStatus(`删除失败：${data.message || '未知错误'}`);
+                }
+                updateConfigFileActions();
+            } else if (data.type === 'upload_config_status') {
+                pendingConfigAction = '';
+                const outcome = data.outcome === 'unchanged' ? 'GitHub 已有相同版本' : '已上传到 GitHub';
+                setConfigFileStatus(data.success ? `${outcome}：${data.filename}` : `上传失败：${data.message || '未知错误'}`,
+                    data.success ? data.url : null);
+                updateConfigFileActions();
             } else if (data.type === 'apply_status') {
-                if (data.success) alert("雷达配置已成功下发并应用！");
-                else if (data.message) alert(`配置下发失败：${data.message}`);
+                if (data.success) {
+                    activeConfigFilename = data.filename;
+                    updateConfigFileActions();
+                    if (select.value === data.filename) requestConfigContent(data.filename);
+                    alert("雷达配置已成功下发并应用！");
+                } else if (data.message) alert(`配置下发失败：${data.message}`);
                 else alert("应用失败，请检查雷达串口状态。");
             } else if (data.type === 'pointcloud_record_status') {
                 pointcloudRecording = !!data.recording;
@@ -7522,11 +7616,26 @@
             const currentName = document.getElementById('configSelect').value || 'new_config.cfg';
             const newName = prompt("请输入配置文件名 (注意以 .cfg 结尾):", currentName);
             if (newName) {
-                pendingSavedConfigName = newName;
-                saveLastConfig(newName, content);
                 ws.send(JSON.stringify({ type: "save_config", filename: newName, content }));
             }
         });
+
+        for (const [buttonId, type] of [['deleteConfigBtn', 'delete_config'], ['uploadConfigBtn', 'upload_config']]) {
+            document.getElementById(buttonId).addEventListener('click', event => {
+                updateConfigFileActions();
+                if (event.currentTarget.disabled) return;
+                const filename = document.getElementById('configSelect').value;
+                const deleting = type === 'delete_config';
+                const message = deleting
+                    ? `确认删除服务端保存的配置 ${filename}？该文件和当前编辑草稿会被移除。`
+                    : `确认上传已保存的 ${filename} 到 GitHub 的 ${configGithubDestination}？同名文件会被更新，编辑器草稿请先保存。`;
+                if (!confirm(message)) return;
+                pendingConfigAction = type;
+                updateConfigFileActions();
+                setConfigFileStatus(deleting ? '正在删除配置…' : '正在上传到 GitHub…');
+                ws.send(JSON.stringify({ type, filename, revision: configRevision }));
+            });
+        }
 
         document.getElementById('applyConfigBtn').addEventListener('click', (event) => {
             const fname = document.getElementById('configSelect').value;

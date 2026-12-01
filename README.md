@@ -225,6 +225,27 @@ journalctl -u radar.service -f
 sudo systemctl restart radar.service
 ```
 
+### 配置面板上传到 GitHub
+
+选中一个已保存的 `.cfg` 后可以从雷达服务所在设备删除该文件。正在运行的配置需要先切换运行配置。需要上传编辑后的内容时，先点「保存场景」，再点「上传到 GitHub」。上传将该文件写到指定分支的 `Config/` 目录，同名文件更新，相同内容沿用已有版本。
+
+GitHub 上传默认关闭。启用时，在树莓派创建仅 root 可读写的 `/etc/radar-config-github.env`，例如先用 `sudo touch` 和 `sudo chmod 600` 创建文件和设置权限，再用 `sudoedit` 填写以下变量。分支须已存在，令牌使用仅对目标仓库授予 **Contents: Read and write** 的细粒度令牌。
+
+```ini
+RADAR_CFG_GITHUB_REPOSITORY=MrDolphin/awr2944_config_with_process
+RADAR_CFG_GITHUB_BRANCH=radar-configs
+RADAR_CFG_GITHUB_TOKEN=填入令牌
+```
+
+使用 `sudo systemctl edit radar.service` 添加以下设置。仅在 WebSocket 服务限受信任操作员访问的网络中启用，因为连接该服务的客户端可以触发上传。
+
+```ini
+[Service]
+EnvironmentFile=/etc/radar-config-github.env
+```
+
+在设备维护窗口重启 `radar.service`，然后重新连接网页。上传成功后面板会显示 GitHub 文件链接。直接在终端启动服务时，向进程提供相同的三个环境变量即可。
+
 ## 旧直部署迁移
 
 若现有 `radar.service` 仍引用 `/home/pi/radar_server.py`，先记录实际命令，再在维护窗口安装 `/home/pi/camera_web_fusion` 的受管服务。不要继续手工覆盖旧 `/home/pi` 脚本；新服务必须从受管 Git 检出启动。

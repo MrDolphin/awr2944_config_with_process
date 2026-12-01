@@ -276,6 +276,51 @@ class RadarAppTests(unittest.TestCase):
         }""", cfg)
         return page
 
+    def test_cfg_file_actions_confirm_upload_and_remove_deleted_cache(self):
+        with sync_playwright() as playwright:
+            browser = self._new_browser(playwright)
+            page = self._open_mock_config_page(browser, "sensorStop\n")
+            delete = page.locator("#deleteConfigBtn")
+            upload = page.locator("#uploadConfigBtn")
+            self.assertTrue(upload.is_disabled())
+            page.evaluate("""() => {
+                sendConfigResponse({type: 'config_list', files: ['first.cfg', 'next.cfg'],
+                    active_filename: 'first.cfg', github_destination: 'owner/repo · radar-configs'});
+                sendConfigResponse({type: 'config_content', filename: 'first.cfg', content: 'sensorStop\\n', revision: 'saved'});
+                document.getElementById('configEditor').value = 'unsaved draft';
+            }""")
+            self.assertTrue(delete.is_disabled())
+            upload.click()
+            self.assertEqual(page.evaluate("configMessages.filter(m => m.type === 'upload_config')"), [
+                {"type": "upload_config", "filename": "first.cfg", "revision": "saved"},
+            ])
+            self.assertTrue(upload.is_disabled())
+            self.assertIn("owner/repo · radar-configs", page.evaluate("configConfirms.at(-1)"))
+            url = "https://github.com/owner/repo/blob/radar-configs/Config/first.cfg"
+            page.evaluate("""url => sendConfigResponse({type: 'upload_config_status', filename: 'first.cfg',
+                success: true, outcome: 'created', url})""", url)
+            self.assertEqual(page.locator("#cfgGithubLink").get_attribute("href"), url)
+
+            page.evaluate("sendConfigResponse({type: 'system_health_status', active_config: {name: 'next.cfg'}})")
+            page.evaluate("window.confirm = () => false")
+            delete.click()
+            self.assertEqual(page.evaluate("configMessages.filter(m => m.type === 'delete_config')"), [])
+            page.evaluate("window.confirm = () => true")
+            delete.click()
+            self.assertEqual(page.evaluate("configMessages.at(-1)"),
+                             {"type": "delete_config", "filename": "first.cfg", "revision": "saved"})
+            page.evaluate("""() => {
+                sendConfigResponse({type: 'delete_config_status', success: true, filename: 'first.cfg'});
+                sendConfigResponse({type: 'config_list', files: ['next.cfg'], active_filename: 'next.cfg',
+                    github_destination: 'owner/repo · radar-configs'});
+            }""")
+            self.assertEqual(page.locator("#configSelect").input_value(), "")
+            self.assertEqual(page.locator("#configEditor").input_value(), "")
+            self.assertEqual(page.locator("#configSelect option[value='first.cfg']").count(), 0)
+            self.assertIsNone(page.evaluate("localStorage.getItem('radar_last_config_name')"))
+            self.assertEqual(page.locator("#cfgFileStatus").inner_text(), "已删除 first.cfg")
+            browser.close()
+
     def test_cfg_form_updates_adc_sample_count_tx_chirps_and_physics(self):
         cfg = (Path(__file__).resolve().parents[1] / "Config" / "profile-2944.cfg").read_text(encoding="utf-8")
         with sync_playwright() as playwright:
