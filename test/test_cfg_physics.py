@@ -144,3 +144,70 @@ class CfgPhysicsTests(unittest.TestCase):
                 self.assertAlmostEqual(result["duty_cycle_pct"], duty)
                 self.assertAlmostEqual(result["estimated_uart_pct"], 28.16 if period_ms == 20 else 56.32)
                 self.assertLessEqual(result["adc_end_us"], float(profile.split()[3]))
+
+    def test_roll90_presets_have_expected_waveforms_fov_and_no_guardrail_conflicts(self):
+        cases = (
+            (
+                "preset_roll90_1tx_clean_40m.cfg",
+                "channelCfg 15 1 0 0 0",
+                "profileCfg 0 77 15 6 52 0 0 50 1 1024 25000 0 0 158",
+                ("chirpCfg 0 0 0 0 0 0 0 1",),
+                "frameCfg 0 0 32 0 1024 20 1 0",
+                "cfarFovCfg -1 1 -14 14.00",
+                "aoaFovCfg -1 -12 12 -90 90",
+                512,
+                52.0,
+                10.72,
+                28.16,
+            ),
+            (
+                "preset_roll90_4tx_tdm_40m.cfg",
+                "channelCfg 15 15 0 0 0",
+                "profileCfg 0 77 15 6 32 0 0 50 1 512 25000 0 0 158",
+                (
+                    "chirpCfg 0 0 0 0 0 0 0 1",
+                    "chirpCfg 1 1 0 0 0 0 0 4",
+                    "chirpCfg 2 2 0 0 0 0 0 8",
+                    "chirpCfg 3 3 0 0 0 0 0 2",
+                ),
+                "frameCfg 0 3 16 0 512 25 1 0",
+                "cfarFovCfg -1 1 -5.0 5.00",
+                "aoaFovCfg -1 -12 12 -25 25",
+                256,
+                32.0,
+                12.032,
+                15.9744,
+            ),
+        )
+        for (
+            filename, channel_cmd, profile_cmd, chirp_cmds, frame_cmd,
+            doppler_fov, aoa_fov, bins, ramp_end_us, duty, uart_pct,
+        ) in cases:
+            with self.subTest(filename=filename):
+                raw = (CONFIG_DIR / filename).read_bytes()
+                self.assertFalse(raw.startswith(b"\xef\xbb\xbf"))
+                self.assertNotIn(b"\r", raw)
+                cfg = raw.decode("utf-8")
+                self.assertTrue(cfg.startswith("% 理论候选配置，待实机核验（不代表已通过实测验收）\n"))
+                commands = cfg.splitlines()
+                for command in (
+                    channel_cmd,
+                    profile_cmd,
+                    *chirp_cmds,
+                    frame_cmd,
+                    "guiMonitor -1 1 1 0 0 0 1",
+                    "cfarCfg -1 0 2 8 4 3 0 15 1",
+                    "cfarCfg -1 1 0 4 2 3 1 12 1",
+                    "multiObjBeamForming -1 0 0.5",
+                    "cfarFovCfg -1 0 1.2 40",
+                    doppler_fov,
+                    aoa_fov,
+                    "sensorStart",
+                ):
+                    self.assertIn(command, commands)
+                result = analyze_cfg_physics(cfg)
+                self.assertEqual(result["blocking_issues"], [])
+                self.assertEqual(result["profile_bins"], bins)
+                self.assertAlmostEqual(result["duty_cycle_pct"], duty)
+                self.assertAlmostEqual(result["estimated_uart_pct"], uart_pct)
+                self.assertLessEqual(result["adc_end_us"], ramp_end_us)
