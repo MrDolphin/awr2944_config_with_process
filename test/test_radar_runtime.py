@@ -33,6 +33,85 @@ class ConfigPathTests(unittest.TestCase):
 
 
 class RecorderTests(unittest.TestCase):
+    def test_quick_check_persists_windowed_peaks_and_frame_coverage(self):
+        with tempfile.TemporaryDirectory() as directory:
+            recorder = PointCloudRecorder(directory)
+            capture = Path(recorder.start({"sha256": "cfg"}, quick_check={
+                "truth_m": 2.1, "search_half_width_m": 0.7,
+            }))
+            self.assertEqual(recorder.status()["capture_id"], capture.name)
+            frames = [
+                {"range_profile": [900, 1, 8, 1, 29, 2, 500], "range_profile_bin_size_m": 0.5},
+                {"range_profile": [900, 1, 2, 8, 1, 29, 500], "range_profile_bin_size_m": 0.5},
+                {"range_profile": [0, 1, 2, 3, 4, 5, 6], "range_profile_bin_size_m": 0.5},
+                {"range_profile": [0, 1, 2, 3, 4, 5, 6]},
+                {},
+                {"range_profile": [0, 1, 8, 2, 29, 2, 1], "range_profile_bin_size_m": 0.5,
+                 "range_profile_config_sha256": "different"},
+            ]
+            for number, frame in enumerate(frames, 10):
+                recorder.record_frame({
+                    "frame_num": number, "range_profile_config_sha256": "cfg", **frame,
+                })
+            status = recorder.stop()
+            summary = status["quick_check"]
+            self.assertEqual(status["capture_id"], capture.name)
+            self.assertEqual(recorder.status()["capture_id"], "")
+            self.assertEqual(status["frames"], 6)
+            self.assertEqual(summary["profile_frames"], 5)
+            self.assertEqual(summary["scaled_frames"], 3)
+            self.assertEqual(summary["config_mismatch_frames"], 1)
+            self.assertEqual(summary["peak_frames"], 2)
+            self.assertEqual(summary["bin_size_m"], 0.5)
+            self.assertEqual(summary["bin_count"], 7)
+            self.assertEqual(summary["last_peak_frame_num"], 11)
+            self.assertEqual(summary["last_peak_bin"], 3)
+            self.assertEqual(summary["last_peak_value"], 8)
+            self.assertEqual(summary["max_peak_value"], 29)
+            self.assertEqual(summary["last_peak_m"], 1.5)
+            self.assertAlmostEqual(summary["mean_peak_m"], 1.75)
+            self.assertAlmostEqual(summary["mean_error_m"], -0.35)
+            self.assertEqual(summary["min_peak_m"], 1.5)
+            self.assertEqual(summary["max_peak_m"], 2.0)
+            metadata = json.loads((capture / "metadata.json").read_text(encoding="utf-8"))
+            self.assertEqual(metadata["quick_check"], summary)
+
+            capture_no_truth = Path(recorder.start())
+            recorder.record_frame({
+                "frame_num": 99, "range_profile": [900, 2, 9, 9, 2],
+                "range_profile_bin_size_m": 0.25,
+            })
+            stopped_no_truth = recorder.stop()
+            summary = stopped_no_truth["quick_check"]
+            self.assertEqual(stopped_no_truth["capture_id"], capture_no_truth.name)
+            self.assertEqual(summary["last_peak_m"], 0.5)
+            self.assertEqual(summary["last_peak_bin"], 2)
+            self.assertEqual(summary["last_peak_value"], 9)
+            self.assertEqual(summary["bin_count"], 5)
+            self.assertIsNone(summary["mean_error_m"])
+
+    def test_quick_check_rejects_invalid_truth_without_creating_capture(self):
+        with tempfile.TemporaryDirectory() as directory:
+            recorder = PointCloudRecorder(directory)
+            for invalid in ([], {"truth_m": "2", "search_half_width_m": 0.5},
+                            {"truth_m": 1, "search_half_width_m": 0},
+                            {"truth_m": float("nan"), "search_half_width_m": 0.5}):
+                with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                    recorder.start(quick_check=invalid)
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_final_sync_error_is_reported_in_stop_and_capture_metadata(self):
+        with tempfile.TemporaryDirectory() as directory:
+            recorder = PointCloudRecorder(directory)
+            capture = Path(recorder.start())
+            with patch.object(recorder, "_flush", side_effect=OSError("sync failed")):
+                status = recorder.stop()
+            self.assertIn("sync failed", status["writer_error"])
+            self.assertFalse(recorder.status()["enabled"])
+            metadata = json.loads((capture / "metadata.json").read_text(encoding="utf-8"))
+            self.assertEqual(metadata["recording_status"], "failed")
+            self.assertEqual(metadata["writer_error"], status["writer_error"])
+
     def test_completed_turn_diagnostics_are_saved_separately_from_frame_events(self):
         with tempfile.TemporaryDirectory() as directory:
             recorder = PointCloudRecorder(directory)

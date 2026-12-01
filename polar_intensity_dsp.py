@@ -42,6 +42,36 @@ def apply_fixed_db_window(db_values, *, floor_db: float = 35.0, span_db: float =
     return np.asarray(np.clip((values - floor_db) / span_db, 0.0, 1.0))
 
 
+def apply_stc_compensation_db(
+    intensity_db,
+    ranges_m,
+    *,
+    slope_db_per_decade: float = 18.0,
+    ref_range_m: float = 20.0,
+    max_adjust_db: float = 24.0,
+) -> np.ndarray:
+    """Apply Sensitivity Time Control (STC) gain vs range in dB, preserving NaN."""
+    if not math.isfinite(slope_db_per_decade) or slope_db_per_decade < 0:
+        raise ValueError('slope_db_per_decade must be finite and nonnegative')
+    if not math.isfinite(ref_range_m) or ref_range_m <= 0:
+        raise ValueError('ref_range_m must be finite and positive')
+    if not math.isfinite(max_adjust_db) or max_adjust_db < 0:
+        raise ValueError('max_adjust_db must be finite and nonnegative')
+    grid = np.asarray(intensity_db, dtype=np.float64)
+    ranges = np.asarray(ranges_m, dtype=np.float64)
+    if ranges.ndim != 1 and ranges.shape != grid.shape:
+        raise ValueError('ranges_m must be 1D or match intensity_db shape')
+    if ranges.ndim == 1 and grid.ndim >= 1 and ranges.shape[0] != grid.shape[-1]:
+        raise ValueError('1D ranges_m length must match trailing axis of intensity_db')
+    if not np.isfinite(ranges).all() or np.any(ranges < 0):
+        raise ValueError('ranges_m must be finite and nonnegative')
+    if slope_db_per_decade == 0:
+        return grid.copy()
+    raw_adjust = slope_db_per_decade * np.log10(np.maximum(ranges, 1e-6) / ref_range_m)
+    adjust = np.clip(raw_adjust, -max_adjust_db, max_adjust_db)
+    return np.where(np.isfinite(grid), grid + adjust, np.nan)
+
+
 @dataclass(frozen=True)
 class OsCfarConfig:
     guard_range: int = 2

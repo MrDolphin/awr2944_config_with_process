@@ -2640,6 +2640,230 @@ class RadarAppTests(unittest.TestCase):
             self.assertFalse(any(item.get("type") == "gimbal_scan" and item.get("action") == "start" for item in commands))
             browser.close()
 
+    def test_pointcloud_stop_fetches_actual_capture_review_and_opens_replay(self):
+        with sync_playwright() as playwright:
+            browser = self._new_browser(playwright)
+            page = self._open_mock_config_page(browser, "")
+            page.evaluate("""() => {
+                window.recordAlerts = [];
+                window.alert = message => recordAlerts.push(message);
+                Object.defineProperty(navigator, 'clipboard', {
+                    value: { writeText: async text => { window.copiedQuickCheck = text; } },
+                });
+            }""")
+            self.assertEqual(page.locator("#quickCheckTruth").count(), 0)
+            self.assertEqual(page.locator("#quickCheckHalfWidth").count(), 0)
+
+            button = page.locator("#recordPointcloudBtn")
+            open_btn = page.locator("#openRecordedCaptureBtn")
+            copy_btn = page.locator("#copyQuickCheckBtn")
+            button.click()
+            start_cmd = page.evaluate("configMessages.find(m => m.type === 'pointcloud_record' && m.action === 'start')")
+            self.assertNotIn("quick_check", start_cmd)
+
+            live_status = {
+                "type": "pointcloud_record_status", "recording": True,
+                "capture_id": "capture_fixture", "path": "captures/capture_fixture",
+                "frames": 6, "rows": 12, "dropped_frames": 0, "writer_error": None,
+            }
+            page.evaluate("sendConfigResponse", live_status)
+            self.assertTrue(copy_btn.is_disabled())
+            self.assertTrue(open_btn.is_disabled())
+            report = page.locator("#quickCheckReport")
+            self.assertIn("录制中", report.inner_text())
+            self.assertIn("capture_fixture", report.inner_text())
+
+            button.click()
+            stop_status = {
+                "type": "pointcloud_record_status", "recording": False,
+                "capture_id": "capture_fixture", "path": "captures/capture_fixture",
+                "frames": 6, "rows": 12, "dropped_frames": 1, "writer_error": "disk full",
+            }
+            page.evaluate("sendConfigResponse", stop_status)
+            self.assertEqual(page.evaluate("recordAlerts"), [])
+            self.assertEqual(
+                page.evaluate("configMessages.filter(m => m.type === 'replay').slice(-2).map(m => [m.action, m.capture_id || null])"),
+                [["list", None], ["analysis", "capture_fixture"]],
+            )
+
+            analysis = {
+                "capture_id": "capture_fixture",
+                "summary": {
+                    "frame_count": 6,
+                    "empty_frame_count": 1,
+                    "point_count": 12,
+                    "duration_s": 1.0,
+                    "frames_per_second": 5.0,
+                    "points_per_frame": {"median": 2.0, "mean": 2.0, "p95": 3.0, "min": 0.0, "max": 3.0},
+                    "frame_interval_ms": {"median": 200.0, "p95": 210.0},
+                    "range_m": {"min": 4.7, "median": 4.9, "max": 24.4, "mean": 8.0},
+                    "snr_db": {"mean": 14.2, "median": 14.0, "max": 18.5},
+                    "noise_db": {"mean": 5.1},
+                    "dropped_frames": 1,
+                    "dropped_queues": {"frames": 1, "motor_samples": 0, "registration_events": 0,
+                                       "turn_diagnostics": 0, "map_resets": 0},
+                    "frame_continuity": {"raw_missing_frames": 2, "frame_gap_count": 1, "frame_resets": 0},
+                    "writer_error": "disk full",
+                    "recording_status": "failed",
+                    "active_config": {"name": "4TX_4RX_400m_v1.cfg", "sha256": "abc", "cfg_sha256_verified": True},
+                    "tlv2_profile": {
+                        "raw_available": True, "valid_frames": 6, "tlv2_missing_frames": 0,
+                        "malformed_packets": 0, "bin_count": 256, "bin_size_m": 1.6265, "max_range_m": 414.75,
+                        "noise_floor_q9": 3200.0, "noise_floor_db": 37.6,
+                        "peak_bin": {"median": 3.0}, "peak_range_m": {"median": 4.88, "min": 4.88, "max": 24.4},
+                        "peak_q9": {"median": 5400.0, "max": 5600.0}, "peak_relative_db": {"median": 25.9},
+                        "dominant_peak": {"bin": 3, "range_m": 4.88, "frame_count": 5, "frame_ratio": 5 / 6},
+                        "top_local_peaks": [
+                            {"bin": 3, "range_m": 4.88, "frame_count": 5, "frame_ratio": 5 / 6,
+                             "mean_q9": 5400.0, "max_q9": 5600, "mean_relative_db": 25.9},
+                            {"bin": 15, "range_m": 24.4, "frame_count": 2, "frame_ratio": 2 / 6,
+                             "mean_q9": 4450.0, "max_q9": 4600, "mean_relative_db": 14.7},
+                        ],
+                    },
+                    "point_range_buckets": [
+                        {"range_start_m": 4.0, "range_end_m": 5.0, "point_count": 9, "frame_count": 5,
+                         "mean_range_m": 4.85, "mean_snr_db": 15.2, "mean_speed_abs_mps": 0.1},
+                        {"range_start_m": 24.0, "range_end_m": 25.0, "point_count": 3, "frame_count": 2,
+                         "mean_range_m": 24.4, "mean_snr_db": 11.4, "mean_speed_abs_mps": 0.2},
+                    ],
+                    "registration": {"enabled": True, "motor_sample_count": 20, "event_count": 6,
+                                     "registered_count": 6, "rejected_count": 0,
+                                     "yaw_min_deg": 32.0, "yaw_max_deg": 87.0, "yaw_span_deg": 55.0,
+                                     "complete_turn_count": 0},
+                },
+                "trend": [],
+            }
+            page.evaluate("sendConfigResponse", {
+                "type": "replay_capture_list",
+                "captures": [{"id": "capture_fixture", "frames": 6, "recording_status": "failed",
+                              "dropped_frames": 1, "writer_error": "disk full"}],
+            })
+            page.evaluate("sendConfigResponse", {
+                "type": "replay_analysis", "capture_id": "capture_fixture", "analysis": analysis,
+            })
+            page.evaluate("() => updateRecordingHealth({enabled: false, path: '', frames: 6})")
+
+            text = report.inner_text()
+            for expected in ("capture_fixture", "录制队列丢帧 1", "归档帧号断档 2", "写盘异常 · disk full",
+                             "4.88", "24.40", "4.0–5.0 m"):
+                self.assertIn(expected, text)
+            self.assertFalse(copy_btn.is_disabled())
+            self.assertFalse(open_btn.is_disabled())
+
+            copy_btn.click()
+            self.assertEqual(page.evaluate("window.copiedQuickCheck"), text)
+
+            open_btn.click()
+            self.assertEqual(page.locator("#panelHeading").inner_text(), "点云分析工作台")
+            self.assertTrue(page.locator("details.analysis-quality-details").evaluate("el => el.open"))
+            self.assertEqual(page.locator("#replayCaptureSelect").input_value(), "capture_fixture")
+            self.assertIn("24.40", page.locator("#replayQuickCheckReport").text_content())
+            self.assertIn("4.0–5.0 m", page.locator("#replayPeakBreakdown").inner_text())
+            page.locator("#copyReplayReportBtn").click()
+            self.assertIn("capture_fixture", page.evaluate("window.copiedQuickCheck"))
+            browser.close()
+
+    def test_historical_ppi_click_inspects_cell_and_syncs_range_profile_with_background_overlay(self):
+        import math
+        page_errors = []
+        page_url = (Path(__file__).resolve().parents[1] / "radar_app.html").as_uri()
+        with sync_playwright() as playwright:
+            browser = self._new_browser(playwright)
+            page = browser.new_page(viewport={"width": 1600, "height": 960})
+            page.on("pageerror", lambda err: page_errors.append(str(err)))
+            page.goto(page_url, wait_until="networkidle")
+
+            self.assertEqual(page.locator("#rangeProfileRangeMode").input_value(), "full")
+            self.assertFalse(page.locator("#rangeProfileOverlayBg").is_checked())
+            self.assertTrue(page.locator("#rangeProfileResetInspectBtn").is_hidden())
+
+            page.select_option("#ppiViewSelect", "intensity")
+            page.select_option("#ppiDisplayRangeSelect", "30")
+            page.evaluate("""() => {
+                const encode = arr => btoa(arr.map(v => String.fromCharCode(v & 255, v >> 8)).join(''));
+                const spokes = [];
+                for (let i = 0; i < 16; i++) {
+                    const bins = Array(256).fill(3200);
+                    bins[0] = 3800;
+                    bins[3] = 5300;
+                    if (i === 7) bins[15] = 4600;
+                    spokes.push({
+                        yaw_deg: (360 - i * 2) % 360,
+                        frame_num: 100 + i,
+                        record_index: i,
+                        profile_u16le: encode(bins),
+                    });
+                }
+                const frame = {
+                    record_index: 15,
+                    frame_num: 115,
+                    points: [],
+                    tlv_types: [2],
+                    historical_intensity: {
+                        selected_status: 'registered',
+                        selected_profile_u16le: spokes[15].profile_u16le,
+                        bin_size_m: 1.6265,
+                        window: {mode: 'rolling', complete: false, start_record_index: 0, end_record_index: 15},
+                        spokes,
+                        internal_gaps: [],
+                    },
+                };
+                replayState.active = true;
+                replayState.captureId = 'capture_test_click';
+                replayState.frames = spokes.map(s => ({record_index: s.record_index, frame_num: s.frame_num}));
+                replayState.displayedFrame = frame;
+                renderHistoricalIntensityPpi(frame);
+            }""")
+            before_chart = page.evaluate("rangeProfileCanvas.toDataURL()")
+
+            canvas = page.locator("#radarCanvas")
+            canvas.scroll_into_view_if_needed()
+            box = canvas.bounding_box()
+            # 15 * 1.6265 = 24.3975 m on a 30 m display range -> fraction = 24.3975 / 30.0
+            frac = (15 * 1.6265) / 30.0
+            radius = min(box["width"], box["height"]) * 0.46 * frac
+            angle_rad = math.radians(14.0)
+            page.mouse.click(
+                box["x"] + box["width"] / 2 + radius * math.sin(angle_rad),
+                box["y"] + box["height"] / 2 - radius * math.cos(angle_rad),
+            )
+
+            evidence = page.locator("#ppiGapEvidence").inner_text(timeout=1500)
+            for expected in ("已采样", "14.00°", "#107", "bin 15", "4600", "3200", "+1400"):
+                self.assertIn(expected, evidence)
+            readout = page.locator("#rangeProfileReadout").inner_text()
+            self.assertIn("#107", readout)
+            self.assertIn("24.4", readout)
+            self.assertNotEqual(page.evaluate("rangeProfileCanvas.toDataURL()"), before_chart)
+            self.assertTrue(page.locator("#rangeProfileResetInspectBtn").is_visible())
+            self.assertEqual(page.evaluate("replayState.displayedFrame.frame_num"), 115)
+
+            page.locator("#rangeProfileResetInspectBtn").click()
+            self.assertTrue(page.locator("#rangeProfileResetInspectBtn").is_hidden())
+            self.assertNotIn("#107", page.locator("#rangeProfileReadout").inner_text())
+
+            page.select_option("#rangeProfileRangeMode", "30")
+            page.locator("#rangeProfileOverlayBg").check()
+            self.assertNotEqual(page.evaluate("rangeProfileCanvas.toDataURL()"), before_chart)
+            browser.close()
+        self.assertEqual(page_errors, [])
+
+    def test_live_intensity_blank_explains_stale_encoder_when_tlv2_is_present(self):
+        page_url = (Path(__file__).resolve().parents[1] / "radar_app.html").as_uri()
+        with sync_playwright() as playwright:
+            browser = self._new_browser(playwright)
+            page = browser.new_page()
+            page.goto(page_url)
+            report = page.locator("#intensityPpiStatus")
+            page.evaluate("""() => renderIntensityPpiFrame({
+                range_profile: [7, 8, 9], range_profile_bin_size_m: 0.5,
+                gimbal_scan: {enabled: false, live_registration: {state: 'stale'}},
+            }, true)""")
+            self.assertIn("已收到 TLV2", report.text_content())
+            self.assertIn("编码器采样已过期", report.text_content())
+            self.assertIn("0 条实测方位线", report.text_content())
+            browser.close()
+
     def test_offline_replay_controls_render_without_javascript_errors(self):
         page_errors = []
         page_url = (Path(__file__).resolve().parents[1] / "radar_app.html").as_uri()
@@ -3164,6 +3388,201 @@ class RadarAppTests(unittest.TestCase):
                 self.assertLessEqual(abs(positions["workspace"] - positions["profile"]), 2, mode)
                 self.assertLessEqual(abs(positions["workspace"] - positions["camera"]), 2, mode)
             browser.close()
+
+    def test_config_panel_and_apply_button_stay_inside_viewport_at_100pct_zoom(self):
+        """At 100% zoom on laptop viewports, the config panel must scroll cleanly to the apply button."""
+        cfg = (Path(__file__).resolve().parents[1] / "Config" / "preset_near_docking_40m.cfg").read_text(encoding="utf-8")
+        with sync_playwright() as playwright:
+            browser = self._new_browser(playwright)
+            for width, height in ((1280, 720), (1440, 900)):
+                with self.subTest(viewport=(width, height)):
+                    page = browser.new_page(viewport={"width": width, "height": height})
+                    page.add_init_script("""
+                        window.configMessages = [];
+                        window.confirm = () => true;
+                        window.WebSocket = class {
+                            static OPEN = 1;
+                            constructor() {
+                                this.readyState = WebSocket.OPEN;
+                                window.mockRadarSocket = this;
+                                setTimeout(() => this.onopen(), 0);
+                            }
+                            send(message) { configMessages.push(JSON.parse(message)); }
+                        };
+                        window.sendConfigResponse = response =>
+                            mockRadarSocket.onmessage({data: JSON.stringify(response)});
+                    """)
+                    page.goto((Path(__file__).resolve().parents[1] / "radar_app.html").as_uri())
+                    page.locator("#connectBtn").click()
+                    page.locator("#statusIndicator.connected").wait_for()
+                    page.evaluate("""content => {
+                        sendConfigResponse({type: 'config_list', files: ['preset_near_docking_40m.cfg'],
+                            active_filename: 'preset_near_docking_40m.cfg'});
+                        document.getElementById('configSelect').value = 'preset_near_docking_40m.cfg';
+                        sendConfigResponse({type: 'config_content', filename: 'preset_near_docking_40m.cfg', content});
+                    }""", cfg)
+
+                    panel_box = page.locator("#configPanel").bounding_box()
+                    self.assertLessEqual(panel_box["y"] + panel_box["height"], height + 1)
+
+                    apply_btn = page.locator("#applyConfigBtn")
+                    apply_initial = apply_btn.bounding_box()
+                    self.assertGreaterEqual(apply_initial["y"], 0)
+                    self.assertLessEqual(apply_initial["y"] + apply_initial["height"], height + 1)
+
+                    page.evaluate("() => { const p = document.getElementById('configPanel'); p.scrollTop = p.scrollHeight; }")
+                    physics_box = page.locator("#cfgPhysicsSummary").bounding_box()
+                    apply_scrolled = apply_btn.bounding_box()
+                    self.assertLessEqual(apply_scrolled["y"] + apply_scrolled["height"], height + 1)
+                    self.assertLessEqual(physics_box["y"] + physics_box["height"], apply_scrolled["y"] + 2)
+                    apply_btn.click()
+                    self.assertTrue(any(m.get("type") == "apply_config" for m in page.evaluate("window.configMessages")))
+                    page.close()
+            browser.close()
+
+    def test_js_stc_and_rl_sharpen_match_python_polar_dsp(self):
+        import math
+        import numpy as np
+        import polar_intensity_dsp as dsp
+
+        angles = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0]
+        ranges = [1.5, 5.0, 20.0, 45.0, 120.0]
+        grid = [
+            [
+                40.0 + 18.0 * math.exp(-((row - 5) ** 2) / (2.0 * 1.4 ** 2)) + 0.5 * col
+                for col in range(len(ranges))
+            ]
+            for row in range(len(angles))
+        ]
+        grid[9] = [None] * len(ranges)
+        grid[10] = [None] * len(ranges)
+        kernel = [math.exp(-(k * k) / (2.0 * 1.5 ** 2)) for k in range(-3, 4)]
+
+        with sync_playwright() as playwright:
+            browser = self._new_browser(playwright)
+            page = browser.new_page()
+            page.goto((Path(__file__).resolve().parents[1] / "radar_app.html").as_uri())
+            result = page.evaluate("""({grid, ranges, kernel}) => {
+                if (typeof applyStcCompensationDb !== 'function' ||
+                    typeof richardsonLucyAzimuthSharpen !== 'function' ||
+                    typeof buildGaussianAzimuthPsf !== 'function') {
+                    return {missing: true};
+                }
+                const sanitized = grid.map(row => row.map(v => v === null ? NaN : v));
+                const stc = applyStcCompensationDb(sanitized, ranges, {
+                    slopeDbPerDecade: 18, refRangeM: 20, maxAdjustDb: 24,
+                });
+                const rlWrapped = richardsonLucyAzimuthSharpen(sanitized, kernel, {
+                    iterations: 5, maxGainDb: 12, wrapAzimuth: true,
+                });
+                const rlOpen = richardsonLucyAzimuthSharpen(sanitized, kernel, {
+                    iterations: 5, maxGainDb: 12, wrapAzimuth: false,
+                });
+                const gaussian = Array.from(buildGaussianAzimuthPsf(8, 1));
+                const enc = rows => rows.map(r => Array.from(r, v => Number.isFinite(v) ? v : null));
+                return {stc: enc(stc), rlWrapped: enc(rlWrapped), rlOpen: enc(rlOpen), gaussian};
+            }""", dict(grid=grid, ranges=ranges, kernel=kernel))
+            browser.close()
+
+        self.assertFalse(result.get("missing"), "Expected STC and Richardson-Lucy DSP functions on page")
+        py_grid = np.array([[np.nan if v is None else v for v in row] for row in grid], dtype=np.float64)
+        py_stc = dsp.apply_stc_compensation_db(py_grid, ranges, slope_db_per_decade=18.0, ref_range_m=20.0, max_adjust_db=24.0)
+        py_rl_wrap = dsp.richardson_lucy_azimuth_sharpen(py_grid, kernel, iterations=5, max_gain_db=12.0, wrap_azimuth=True)["sharpened_db"]
+        py_rl_open = dsp.richardson_lucy_azimuth_sharpen(py_grid, kernel, iterations=5, max_gain_db=12.0, wrap_azimuth=False)["sharpened_db"]
+
+        for actual_rows, expected in ((result["stc"], py_stc),
+                                      (result["rlWrapped"], py_rl_wrap),
+                                      (result["rlOpen"], py_rl_open)):
+            actual = np.array([[np.nan if v is None else v for v in row] for row in actual_rows], dtype=np.float64)
+            self.assertTrue(np.allclose(actual, expected, rtol=0, atol=1e-9, equal_nan=True))
+        self.assertAlmostEqual(sum(result["gaussian"]), 1.0, places=9)
+        self.assertEqual(len(result["gaussian"]) % 2, 1)
+
+    def test_marine_imaging_preset_applies_fixed_db_stc_palette_ema_and_sharpen_without_mutating_raw(self):
+        import math
+        page_errors = []
+        with sync_playwright() as playwright:
+            browser = self._new_browser(playwright)
+            page = browser.new_page(viewport={"width": 1600, "height": 960})
+            page.on("pageerror", lambda err: page_errors.append(str(err)))
+            page.goto((Path(__file__).resolve().parents[1] / "radar_app.html").as_uri(), wait_until="networkidle")
+
+            self.assertEqual(page.locator("#ppiContrastMode").input_value(), "adaptive")
+            self.assertEqual(page.locator("#ppiColorPalette").input_value(), "green")
+            self.assertEqual(page.locator("#ppiStcSlopeInput").input_value(), "0")
+            self.assertEqual(page.locator("#ppiTemporalAlphaSelect").input_value(), "1")
+            self.assertEqual(page.locator("#ppiAzimuthSharpenSelect").input_value(), "off")
+
+            page.select_option("#ppiViewSelect", "intensity")
+            page.select_option("#ppiDisplayRangeSelect", "30")
+            page.evaluate("""() => {
+                const binSize = 0.5;
+                const spokes = [];
+                for (let i = 0; i < 40; i++) {
+                    const bins = Array(80).fill(3200);
+                    bins[0] = 3900;
+                    bins[3] = 5600; // strong uniform near-field clutter ring
+                    // Wide beam target at 15 m (bin 30) centred at yaw = 10 deg (i = 5)
+                    const gain = Math.round(2400 * Math.exp(-((i - 5) ** 2) / (2 * 3.0 ** 2)));
+                    bins[30] += gain;
+                    spokes.push({seq: i + 1, yaw_deg: i * 2, range_profile: Object.freeze(bins), range_profile_bin_size_m: binSize});
+                }
+                window.testSavedSpokes = spokes;
+                renderRadarFrame({
+                    frame_num: 40,
+                    points: [],
+                    range_profile: spokes[5].range_profile,
+                    range_profile_bin_size_m: binSize,
+                    gimbal_scan: {
+                        enabled: true, mode: 'qd4310', live_registration: {state: 'provisional'},
+                        intensity_ppi: {generation: 'marine-test', oldest_seq: 1, latest_seq: 40, spokes},
+                    },
+                });
+            }""")
+            before_profile_canvas = page.evaluate("rangeProfileCanvas.toDataURL()")
+
+            page.locator("#ppiMarinePresetBtn").click()
+            self.assertEqual(page.locator("#ppiContrastMode").input_value(), "fixed_db")
+            self.assertEqual(page.locator("#ppiColorPalette").input_value(), "marine")
+            self.assertGreater(float(page.locator("#ppiStcSlopeInput").input_value()), 0.0)
+            self.assertLess(float(page.locator("#ppiTemporalAlphaSelect").input_value()), 1.0)
+            self.assertNotEqual(page.locator("#ppiAzimuthSharpenSelect").input_value(), "off")
+
+            status_text = page.locator("#intensityPpiStatus").inner_text()
+            for marker in ("航海热力", "STC", "平滑", "方位锐化"):
+                self.assertIn(marker, status_text)
+
+            metrics = page.evaluate("""() => {
+                const lut = getIntensityPpiPolarLut(canvas.width, canvas.height);
+                const sampleRgba = (yaw, bin) => {
+                    const angle = yawToPpiBearing(yaw) * Math.PI / 180;
+                    const r = Math.min(canvas.width, canvas.height) * 0.46 * (bin * 0.5) / 30.0;
+                    const x = Math.floor(canvas.width / 2 + r * Math.sin(angle)) - lut.boxX;
+                    const y = Math.floor(canvas.height / 2 - r * Math.cos(angle)) - lut.boxY;
+                    return Array.from(lut.layerCtx.getImageData(x, y, 1, 1).data);
+                };
+                return {
+                    centerPeak: sampleRgba(10, 30),
+                    shoulder: sampleRgba(18, 30),
+                    unobservedGap: sampleRgba(200, 30),
+                    rawUnchanged: lastRangeProfile === testSavedSpokes[5].range_profile && testSavedSpokes[5].range_profile[30] === 5600,
+                };
+            }""")
+            self.assertGreater(metrics["centerPeak"][0], 180, metrics)
+            self.assertGreater(metrics["centerPeak"][3], 0, metrics)
+            self.assertEqual(metrics["unobservedGap"], [0, 0, 0, 0], metrics)
+            self.assertTrue(metrics["rawUnchanged"])
+            self.assertEqual(page.evaluate("rangeProfileCanvas.toDataURL()"), before_profile_canvas)
+
+            # Toggle back restores diagnostic defaults
+            page.locator("#ppiMarinePresetBtn").click()
+            self.assertEqual(page.locator("#ppiContrastMode").input_value(), "adaptive")
+            self.assertEqual(page.locator("#ppiColorPalette").input_value(), "green")
+            self.assertEqual(page.locator("#ppiStcSlopeInput").input_value(), "0")
+            self.assertEqual(page.locator("#ppiTemporalAlphaSelect").input_value(), "1")
+            self.assertEqual(page.locator("#ppiAzimuthSharpenSelect").input_value(), "off")
+            browser.close()
+        self.assertEqual(page_errors, [])
 
 
 if __name__ == "__main__":

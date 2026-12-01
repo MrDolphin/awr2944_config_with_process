@@ -57,6 +57,81 @@ def config_snapshot(path: str | Path | None) -> dict[str, Any]:
     }
 
 
+def validate_range_quick_check(options: Mapping[str, Any] | None) -> None:
+    if options is None:
+        return
+    if not isinstance(options, Mapping):
+        raise ValueError("距离核对参数格式无效")
+    for key in ("truth_m", "search_half_width_m"):
+        value = options.get(key)
+        try:
+            valid = type(value) in (int, float) and 0 < value and math.isfinite(value)
+        except OverflowError:
+            valid = False
+        if not valid:
+            raise ValueError("激光距离和搜峰半宽必须是大于 0 的有限数值")
+
+
+class _RangeProfileQuickCheck:
+    """Summarize positive local peaks in persisted, physically scaled profiles."""
+
+    def __init__(self, options: Mapping[str, Any] | None, config_hash: str | None):
+        truth = float(options["truth_m"]) if options is not None else None
+        half_width = float(options["search_half_width_m"]) if options is not None else None
+        self._config_hash = config_hash
+        self._lower_m = max(0, truth - half_width) if truth is not None else 0
+        self._upper_m = truth + half_width if truth is not None else math.inf
+        self._summary = dict(
+            truth_m=truth, search_half_width_m=half_width, profile_frames=0, scaled_frames=0,
+            config_mismatch_frames=0, peak_frames=0, bin_size_m=None, bin_count=None,
+            last_peak_m=None, last_peak_bin=None, last_peak_value=None, max_peak_value=None,
+            last_peak_frame_num=None, mean_peak_m=None, mean_error_m=None,
+            min_peak_m=None, max_peak_m=None,
+        )
+
+    def observe(self, frame: Mapping[str, Any]) -> None:
+        profile = frame.get("range_profile")
+        if not profile:
+            return
+        summary = self._summary
+        summary["profile_frames"] += 1
+        summary["bin_count"] = len(profile) if summary["bin_count"] is None else summary["bin_count"]
+        if frame.get("range_profile_config_sha256") != self._config_hash:
+            summary["config_mismatch_frames"] += 1
+            return
+        step = frame.get("range_profile_bin_size_m")
+        if step is None or step <= 0 or not math.isfinite(step * len(profile)):
+            return
+        summary["scaled_frames"] += 1
+        summary["bin_size_m"] = step
+        summary["bin_count"] = len(profile)
+        lower_bin = max(1, math.ceil(min(len(profile) - 1, self._lower_m / step)))
+        upper_bin = math.floor(min(len(profile) - 2, self._upper_m / step))
+        peak_value, peak_bin = 0, None
+        for i in range(lower_bin, upper_bin + 1):
+            if profile[i] > peak_value and profile[i - 1] < profile[i] >= profile[i + 1]:
+                peak_value, peak_bin = profile[i], i
+        if peak_bin is None:
+            return
+        distance = peak_bin * step
+        count = summary["peak_frames"] + 1
+        previous_mean = summary["mean_peak_m"]
+        mean = distance if previous_mean is None else previous_mean + (distance - previous_mean) / count
+        truth = summary["truth_m"]
+        summary.update(
+            peak_frames=count, last_peak_m=distance, last_peak_bin=peak_bin,
+            last_peak_value=peak_value,
+            max_peak_value=peak_value if count == 1 else max(summary["max_peak_value"], peak_value),
+            last_peak_frame_num=frame["frame_num"],
+            mean_peak_m=mean, mean_error_m=mean - truth if truth is not None else None,
+            min_peak_m=distance if count == 1 else min(summary["min_peak_m"], distance),
+            max_peak_m=distance if count == 1 else max(summary["max_peak_m"], distance),
+        )
+
+    def snapshot(self) -> dict[str, Any]:
+        return self._summary.copy()
+
+
 class PointCloudRecorder:
     """Record replayable frames without making the serial parser wait for disk I/O.
 
@@ -108,12 +183,17 @@ class PointCloudRecorder:
         self._dropped_map_resets = 0
         self._writer_error: str | None = None
         self._accepting = False
+        self._quick_check: _RangeProfileQuickCheck | None = None
 
     def start(self, active_config: Mapping[str, Any] | None = None,
-              *, registration: Mapping[str, Any] | None = None) -> str:
+              *, registration: Mapping[str, Any] | None = None,
+              quick_check: Mapping[str, Any] | None = None) -> str:
         with self._lock:
             if self._capture_dir is not None:
                 return str(self._capture_dir)
+            validate_range_quick_check(quick_check)
+            config = dict(active_config or {})
+            profile_check = _RangeProfileQuickCheck(quick_check, config.get("sha256"))
 
             timestamp = time.strftime("%Y%m%d_%H%M%S", time.localtime(self._clock()))
             capture_dir = self._capture_root / f"capture_{timestamp}"
@@ -145,7 +225,7 @@ class PointCloudRecorder:
                 metadata = {
                     "schema_version": 4,
                     "started_at_s": self._clock(),
-                    "active_config": dict(active_config or {}),
+                    "active_config": config,
                     "registration": dict(registration or {}),
                     "recording_status": "active",
                     "files": {
@@ -190,6 +270,7 @@ class PointCloudRecorder:
             self._dropped_turn_diagnostics = 0
             self._dropped_map_resets = 0
             self._writer_error = None
+            self._quick_check = profile_check
             self._accepting = True
             self._queue = queue.Queue(maxsize=self._max_queue_size)
             self._writer_thread = threading.Thread(target=self._writer_loop, name="pointcloud-recorder", daemon=True)
@@ -308,21 +389,27 @@ class PointCloudRecorder:
         if writer_thread is not None:
             writer_thread.join()
         with self._lock:
-            self._flush(sync=True)
+            try:
+                self._flush(sync=True)
+            except OSError as exc:
+                self._writer_error = self._writer_error or f"final sync failed: {exc}"
+            self._close_files()
             status = self.status()
             self._persist_completion_status(status)
-            self._close_files()
+            status["writer_error"] = self._writer_error
             self._queue = None
             self._writer_thread = None
             self._capture_dir = None
             self._metadata_path = None
             self._last_frame = None
+            self._quick_check = None
             return status
 
     def status(self) -> dict[str, Any]:
         with self._lock:
             return {
                 "enabled": self._capture_dir is not None,
+                "capture_id": self._capture_dir.name if self._capture_dir else "",
                 "path": str(self._capture_dir) if self._capture_dir else "",
                 "frames": self._frames,
                 "rows": self._points,
@@ -338,6 +425,7 @@ class PointCloudRecorder:
                 "dropped_turn_diagnostics": self._dropped_turn_diagnostics,
                 "dropped_map_resets": self._dropped_map_resets,
                 "writer_error": self._writer_error,
+                "quick_check": self._quick_check.snapshot() if self._quick_check is not None else None,
             }
 
     def _writer_loop(self) -> None:
@@ -408,6 +496,7 @@ class PointCloudRecorder:
                 ])
             self._frames += 1
             self._points += len(points)
+            self._quick_check.observe(frame)
             sync = self._sync_every_frames > 0 and self._frames % self._sync_every_frames == 0
         # The writer thread owns these files until stop() joins it. Disk sync must
         # not hold the lock used by record_frame() on the serial-reading path.
@@ -443,7 +532,10 @@ class PointCloudRecorder:
                          self._motor_file, self._registration_file, self._turn_diagnostics_file,
                          self._map_resets_file):
             if file_obj is not None:
-                file_obj.close()
+                try:
+                    file_obj.close()
+                except OSError as exc:
+                    self._writer_error = self._writer_error or f"file close failed: {exc}"
         self._frames_file = self._raw_file = self._points_file = self._motor_file = None
         self._registration_file = self._points_writer = None
         self._turn_diagnostics_file = None
@@ -476,6 +568,7 @@ class PointCloudRecorder:
                 "dropped_turn_diagnostics": status["dropped_turn_diagnostics"],
                 "dropped_map_resets": status["dropped_map_resets"],
                 "writer_error": status["writer_error"],
+                "quick_check": status["quick_check"],
             })
             temporary_path = self._metadata_path.with_suffix(".json.tmp")
             with temporary_path.open("w", encoding="utf-8") as handle:

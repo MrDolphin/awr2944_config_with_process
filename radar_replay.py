@@ -8,7 +8,8 @@ import hashlib
 import json
 import math
 import statistics
-from collections import deque
+import struct
+from collections import Counter, deque
 from itertools import islice
 from pathlib import Path
 from typing import Any, Iterator
@@ -20,6 +21,8 @@ from tools.register_scan_capture import iter_packet_tlvs, read_indexed_packet
 
 HISTORICAL_WINDOW_RECORDS = 1024
 MAX_PROFILE_BYTES = 4096
+TI_Q9_DB_PER_COUNT = 20.0 * math.log10(2.0) / 512.0
+TLV2_LOCAL_PEAK_MIN_MARGIN_Q9 = 150
 
 
 class CaptureAccessError(ValueError):
@@ -211,7 +214,13 @@ class CaptureCatalog:
         capture_dir = self._resolve_capture(capture_id)
         metadata = self._read_metadata(capture_dir)
         frames = list(self._iter_frame_records(capture_dir))
-        point_metrics = self._point_metrics_by_frame(capture_dir)
+        point_metrics, point_rows = self._collect_point_analysis(capture_dir)
+        active_config = metadata.get("active_config") if isinstance(metadata.get("active_config"), dict) else {}
+        cfg_text, cfg_verified = _verified_config_text(active_config)
+        tlv2_summary, tlv2_by_record = _analyze_tlv2_profiles(capture_dir, frames, cfg_text)
+        continuity = _analyze_frame_continuity(frames)
+        point_buckets = _analyze_point_range_buckets(point_rows)
+        registration = _analyze_registration(capture_dir, metadata)
         trend = []
         frame_times = []
 
@@ -221,6 +230,7 @@ class CaptureCatalog:
             host_time_s = _finite_number(frame.get("host_time_s"))
             if host_time_s is not None:
                 frame_times.append(host_time_s)
+            frame_tlv2 = tlv2_by_record.get(record_index, {})
             trend.append({
                 "record_index": record_index,
                 "frame_num": frame.get("frame_num"),
@@ -231,6 +241,9 @@ class CaptureCatalog:
                 "speed_abs_mean_mps": _mean_or_none(metrics["speed_abs"]),
                 "snr_mean_db": _mean_or_none(metrics["snr"]),
                 "noise_mean_db": _mean_or_none(metrics["noise"]),
+                "tlv2_peak_bin": frame_tlv2.get("peak_bin"),
+                "tlv2_peak_range_m": frame_tlv2.get("peak_range_m"),
+                "tlv2_peak_q9": frame_tlv2.get("peak_q9"),
             })
 
         intervals_ms = [
@@ -242,7 +255,6 @@ class CaptureCatalog:
         point_counts = [int(frame.get("point_count") or 0) for frame in frames]
         all_metrics = _merge_point_metrics(point_metrics.values())
         duration_s = (frame_times[-1] - frame_times[0]) if len(frame_times) > 1 else 0.0
-        active_config = metadata.get("active_config") if isinstance(metadata.get("active_config"), dict) else {}
 
         return {
             "capture_id": capture_dir.name,
@@ -259,12 +271,25 @@ class CaptureCatalog:
                 "snr_db": _distribution(all_metrics["snr"]),
                 "noise_db": _distribution(all_metrics["noise"]),
                 "raw_bytes": raw_bytes,
-                "dropped_frames": metadata.get("dropped_frames", 0),
+                "dropped_frames": metadata.get("dropped_frames"),
+                "dropped_queues": {
+                    "frames": metadata.get("dropped_frames"),
+                    "motor_samples": metadata.get("dropped_motor_samples"),
+                    "registration_events": metadata.get("dropped_registration_events"),
+                    "turn_diagnostics": metadata.get("dropped_turn_diagnostics"),
+                    "map_resets": metadata.get("dropped_map_resets"),
+                },
+                "frame_continuity": continuity,
                 "writer_error": metadata.get("writer_error"),
                 "recording_status": metadata.get("recording_status", "unknown"),
+                "quick_check": metadata.get("quick_check"),
+                "tlv2_profile": tlv2_summary,
+                "point_range_buckets": point_buckets,
+                "registration": registration,
                 "active_config": {
                     "name": active_config.get("name"),
                     "sha256": active_config.get("sha256"),
+                    "cfg_sha256_verified": cfg_verified,
                 },
             },
             "trend": trend,
@@ -322,12 +347,20 @@ class CaptureCatalog:
     def _count_frames(self, capture_dir: Path) -> int:
         return sum(1 for _ in self._iter_frame_records(capture_dir))
 
+    @classmethod
+    def _point_metrics_by_frame(cls, capture_dir: Path) -> dict[int, dict[str, list[float]]]:
+        metrics, _ = cls._collect_point_analysis(capture_dir)
+        return metrics
+
     @staticmethod
-    def _point_metrics_by_frame(capture_dir: Path) -> dict[int, dict[str, list[float]]]:
+    def _collect_point_analysis(
+        capture_dir: Path,
+    ) -> tuple[dict[int, dict[str, list[float]]], list[tuple[int, float, float | None, float | None]]]:
         points_path = capture_dir / "points.csv"
         metrics: dict[int, dict[str, list[float]]] = {}
+        point_rows: list[tuple[int, float, float | None, float | None]] = []
         if not points_path.is_file():
-            return metrics
+            return metrics, point_rows
         with points_path.open("r", newline="", encoding="utf-8") as handle:
             for row in csv.DictReader(handle):
                 try:
@@ -341,15 +374,18 @@ class CaptureCatalog:
                 velocity = _finite_number(row.get("v_mps"))
                 snr = _finite_number(row.get("snr_db"))
                 noise = _finite_number(row.get("noise_db"))
+                speed_abs = abs(velocity) if velocity is not None else None
                 if x is not None and y is not None and z is not None:
-                    frame_metrics["ranges"].append(math.sqrt(x * x + y * y + z * z))
-                if velocity is not None:
-                    frame_metrics["speed_abs"].append(abs(velocity))
+                    range_m = math.sqrt(x * x + y * y + z * z)
+                    frame_metrics["ranges"].append(range_m)
+                    point_rows.append((record_index, range_m, snr, speed_abs))
+                if speed_abs is not None:
+                    frame_metrics["speed_abs"].append(speed_abs)
                 if snr is not None:
                     frame_metrics["snr"].append(snr)
                 if noise is not None:
                     frame_metrics["noise"].append(noise)
-        return metrics
+        return metrics, point_rows
 
     @staticmethod
     def _read_points(capture_dir: Path, record_index: int) -> list[dict[str, Any]]:
@@ -526,4 +562,278 @@ def _distribution(values: list[float | int]) -> dict[str, float | None]:
         "p95": ordered[p95_index],
         "min": ordered[0],
         "max": ordered[-1],
+    }
+
+
+def _verified_config_text(active_config: Any) -> tuple[str | None, bool]:
+    if not isinstance(active_config, dict):
+        return None, False
+    cfg = active_config.get("content")
+    sha256 = active_config.get("sha256")
+    if isinstance(cfg, str) and isinstance(sha256, str):
+        if hashlib.sha256(cfg.encode("utf-8")).hexdigest() == sha256:
+            return cfg, True
+    return None, False
+
+
+def _analyze_frame_continuity(frames: list[dict[str, Any]]) -> dict[str, int]:
+    raw_missing_frames = 0
+    frame_gap_count = 0
+    frame_resets = 0
+    prev_num: int | None = None
+    for frame in frames:
+        num = frame.get("frame_num")
+        if type(num) is not int or not 0 <= num < 2**32:
+            prev_num = None
+            continue
+        if prev_num is not None:
+            step = (num - prev_num) % 2**32
+            if 0 < step < 100000:
+                if step > 1:
+                    raw_missing_frames += step - 1
+                    frame_gap_count += 1
+            else:
+                frame_resets += 1
+        prev_num = num
+    return {
+        "raw_missing_frames": raw_missing_frames,
+        "frame_gap_count": frame_gap_count,
+        "frame_resets": frame_resets,
+    }
+
+
+def _analyze_tlv2_profiles(
+    capture_dir: Path,
+    frames: list[dict[str, Any]],
+    cfg_text: str | None,
+) -> tuple[dict[str, Any], dict[int, dict[str, Any]]]:
+    raw_path = _archive_file(capture_dir, "frames.tlv")
+    per_frame: dict[int, dict[str, Any]] = {}
+    empty_dist = _distribution([])
+    summary: dict[str, Any] = {
+        "raw_available": raw_path is not None,
+        "valid_frames": 0,
+        "tlv2_missing_frames": 0,
+        "malformed_packets": 0,
+        "bin_count": None,
+        "bin_size_m": None,
+        "max_range_m": None,
+        "noise_floor_q9": None,
+        "noise_floor_db": None,
+        "peak_bin": empty_dist,
+        "peak_range_m": empty_dist,
+        "peak_q9": empty_dist,
+        "peak_relative_db": empty_dist,
+        "dominant_peak": None,
+        "top_local_peaks": [],
+    }
+    if raw_path is None:
+        return summary, per_frame
+
+    bin_size_cache: dict[int, float | None] = {}
+    dominant_counts: Counter[int] = Counter()
+    noise_floors: list[float] = []
+    peak_bins: list[int] = []
+    peak_ranges: list[float] = []
+    peak_q9s: list[int] = []
+    peak_rel_dbs: list[float] = []
+    local_accum: dict[int, dict[str, Any]] = {}
+
+    with raw_path.open("rb") as raw:
+        for frame in frames:
+            record_index = int(frame.get("record_index", -1))
+            status, payload = _historical_profile(raw, frame)
+            if status == "tlv2_missing":
+                summary["tlv2_missing_frames"] += 1
+                continue
+            if status != "valid" or payload is None:
+                summary["malformed_packets"] += 1
+                continue
+
+            bin_count = len(payload) // 2
+            summary["valid_frames"] += 1
+            if summary["bin_count"] is None:
+                summary["bin_count"] = bin_count
+            if bin_count < 2:
+                continue
+            if bin_count not in bin_size_cache:
+                bin_size_cache[bin_count] = range_profile_bin_size_m(cfg_text, bin_count) if cfg_text else None
+            bin_size_m = bin_size_cache[bin_count]
+            if summary["bin_size_m"] is None and bin_size_m is not None:
+                summary["bin_size_m"] = bin_size_m
+                summary["max_range_m"] = (bin_count - 1) * bin_size_m
+
+            vals = struct.unpack(f"<{bin_count}H", payload)
+            frame_floor = float(statistics.median(vals[bin_count // 2:] or vals))
+            noise_floors.append(frame_floor)
+
+            local_peaks = [
+                i for i in range(1, bin_count - 1)
+                if vals[i - 1] < vals[i] >= vals[i + 1]
+            ]
+            primary_bin = (
+                max(local_peaks, key=lambda i: vals[i])
+                if local_peaks
+                else max(range(1, bin_count), key=lambda i: vals[i])
+            )
+            primary_q9 = vals[primary_bin]
+            primary_range_m = primary_bin * bin_size_m if bin_size_m is not None else None
+            primary_rel_db = max(0.0, primary_q9 - frame_floor) * TI_Q9_DB_PER_COUNT
+
+            per_frame[record_index] = {
+                "peak_bin": primary_bin,
+                "peak_range_m": primary_range_m,
+                "peak_q9": primary_q9,
+            }
+            dominant_counts[primary_bin] += 1
+            peak_bins.append(primary_bin)
+            peak_q9s.append(primary_q9)
+            peak_rel_dbs.append(primary_rel_db)
+            if primary_range_m is not None:
+                peak_ranges.append(primary_range_m)
+
+            significant = sorted(
+                (i for i in local_peaks if vals[i] - frame_floor >= TLV2_LOCAL_PEAK_MIN_MARGIN_Q9),
+                key=lambda i: vals[i],
+                reverse=True,
+            )[:3]
+            for b in significant:
+                entry = local_accum.setdefault(b, {"frames": 0, "q9_sum": 0.0, "rel_db_sum": 0.0, "max_q9": 0})
+                entry["frames"] += 1
+                entry["q9_sum"] += vals[b]
+                entry["rel_db_sum"] += max(0.0, vals[b] - frame_floor) * TI_Q9_DB_PER_COUNT
+                if vals[b] > entry["max_q9"]:
+                    entry["max_q9"] = vals[b]
+
+    valid_frames = summary["valid_frames"]
+    primary_bin_size_m = summary["bin_size_m"]
+    if noise_floors:
+        floor_q9 = statistics.median(noise_floors)
+        summary["noise_floor_q9"] = floor_q9
+        summary["noise_floor_db"] = floor_q9 * TI_Q9_DB_PER_COUNT
+    summary["peak_bin"] = _distribution(peak_bins)
+    summary["peak_range_m"] = _distribution(peak_ranges)
+    summary["peak_q9"] = _distribution(peak_q9s)
+    summary["peak_relative_db"] = _distribution(peak_rel_dbs)
+    if dominant_counts and valid_frames > 0:
+        best_bin, best_count = dominant_counts.most_common(1)[0]
+        summary["dominant_peak"] = {
+            "bin": best_bin,
+            "range_m": best_bin * primary_bin_size_m if primary_bin_size_m is not None else None,
+            "frame_count": best_count,
+            "frame_ratio": best_count / valid_frames,
+        }
+    if local_accum and valid_frames > 0:
+        ranked = sorted(
+            local_accum.items(),
+            key=lambda pair: (-pair[1]["rel_db_sum"], -pair[1]["frames"], pair[0]),
+        )[:5]
+        summary["top_local_peaks"] = [
+            {
+                "bin": b,
+                "range_m": b * primary_bin_size_m if primary_bin_size_m is not None else None,
+                "frame_count": item["frames"],
+                "frame_ratio": item["frames"] / valid_frames,
+                "mean_q9": item["q9_sum"] / item["frames"],
+                "max_q9": item["max_q9"],
+                "mean_relative_db": item["rel_db_sum"] / item["frames"],
+            }
+            for b, item in ranked
+        ]
+    return summary, per_frame
+
+
+def _analyze_point_range_buckets(
+    point_rows: list[tuple[int, float, float | None, float | None]],
+) -> list[dict[str, Any]]:
+    if not point_rows:
+        return []
+    max_r = max(row[1] for row in point_rows)
+    step_m = 0.5 if max_r <= 20.0 else 1.0 if max_r <= 80.0 else 2.0
+    buckets: dict[int, dict[str, Any]] = {}
+    for record_index, range_m, snr, speed_abs in point_rows:
+        idx = int(range_m // step_m)
+        bucket = buckets.setdefault(idx, {"frames": set(), "ranges": [], "snrs": [], "speeds": []})
+        bucket["frames"].add(record_index)
+        bucket["ranges"].append(range_m)
+        if snr is not None:
+            bucket["snrs"].append(snr)
+        if speed_abs is not None:
+            bucket["speeds"].append(speed_abs)
+    ordered = sorted(
+        buckets.items(),
+        key=lambda pair: (-len(pair[1]["ranges"]), -len(pair[1]["frames"]), pair[0]),
+    )[:5]
+    return [
+        {
+            "range_start_m": idx * step_m,
+            "range_end_m": (idx + 1) * step_m,
+            "point_count": len(data["ranges"]),
+            "frame_count": len(data["frames"]),
+            "mean_range_m": statistics.fmean(data["ranges"]),
+            "mean_snr_db": _mean_or_none(data["snrs"]),
+            "mean_speed_abs_mps": _mean_or_none(data["speeds"]),
+        }
+        for idx, data in ordered
+    ]
+
+
+def _iter_json_lines(path: Path | None) -> Iterator[dict[str, Any]]:
+    if path is None:
+        return
+    with path.open("r", encoding="utf-8") as handle:
+        for line in handle:
+            if not line.strip():
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, dict):
+                yield obj
+
+
+def _analyze_registration(capture_dir: Path, metadata: dict[str, Any]) -> dict[str, Any]:
+    reg_cfg = metadata.get("registration") if isinstance(metadata.get("registration"), dict) else {}
+    motor_sample_count = sum(1 for _ in _iter_json_lines(_archive_file(capture_dir, "motor_samples.jsonl")))
+    event_count = 0
+    registered_count = 0
+    rejected_count = 0
+    time_basis = None
+    registered_yaws: list[float] = []
+    for event in _iter_json_lines(_archive_file(capture_dir, "live_registration.jsonl")):
+        event_count += 1
+        if time_basis is None and isinstance(event.get("time_basis"), str):
+            time_basis = event.get("time_basis")
+        if event.get("status") == "registered":
+            registered_count += 1
+            yaw = _finite_number(event.get("yaw_deg"))
+            if yaw is not None:
+                registered_yaws.append(yaw % 360.0)
+        else:
+            rejected_count += 1
+    complete_turn_count = sum(
+        1 for turn in _iter_json_lines(_archive_file(capture_dir, "turn_diagnostics.jsonl"))
+        if turn.get("complete") is True
+    )
+    yaw_min_deg = min(registered_yaws) if registered_yaws else None
+    yaw_max_deg = max(registered_yaws) if registered_yaws else None
+    yaw_span_deg: float | None = None
+    if len(registered_yaws) == 1:
+        yaw_span_deg = 0.0
+    elif len(registered_yaws) >= 2:
+        ordered = sorted(registered_yaws)
+        gaps = [b - a for a, b in zip(ordered, ordered[1:])] + [360.0 - ordered[-1] + ordered[0]]
+        yaw_span_deg = max(0.0, 360.0 - max(gaps))
+    return {
+        "enabled": bool(reg_cfg.get("enabled") or motor_sample_count or event_count),
+        "time_basis": time_basis,
+        "motor_sample_count": motor_sample_count,
+        "event_count": event_count,
+        "registered_count": registered_count,
+        "rejected_count": rejected_count,
+        "yaw_min_deg": yaw_min_deg,
+        "yaw_max_deg": yaw_max_deg,
+        "yaw_span_deg": yaw_span_deg,
+        "complete_turn_count": complete_turn_count,
     }

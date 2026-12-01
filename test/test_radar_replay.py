@@ -75,6 +75,12 @@ class CaptureCatalogTests(unittest.TestCase):
         self.assertAlmostEqual(analysis["summary"]["noise_db"]["mean"], 4.0)
         self.assertEqual(analysis["trend"][1]["point_count"], 1)
         self.assertAlmostEqual(analysis["trend"][1]["range_mean_m"], 2.291287847, places=6)
+        self.assertFalse(analysis["summary"]["active_config"]["cfg_sha256_verified"])
+        self.assertEqual(analysis["summary"]["tlv2_profile"]["malformed_packets"], 3)
+        self.assertEqual(analysis["summary"]["dropped_queues"]["frames"], 0)
+        self.assertEqual(analysis["summary"]["frame_continuity"]["frame_resets"], 1)
+        self.assertTrue(analysis["summary"]["point_range_buckets"])
+        self.assertFalse(analysis["summary"]["registration"]["enabled"])
 
 
 class HistoricalIntensityTests(unittest.TestCase):
@@ -220,6 +226,156 @@ class HistoricalIntensityTests(unittest.TestCase):
         self.assertFalse(self.fixed_history(1)["window"]["complete"])
         self.assertFalse(self.fixed_history(85)["window"]["complete"])
         self.assertEqual(self.fixed_history(85)["spokes"][-1]["record_index"], 99)
+
+
+class CaptureAnalysisDetailTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.capture = self.root / "capture_analysis_full"
+        self.capture.mkdir()
+        self.catalog = CaptureCatalog(self.root)
+        cfg = (
+            "profileCfg 0 77 15 6 52 0 0 50 1 64 25000 0 0 158\n"
+            "frameCfg 0 0 32 0 64 20 1 0\n"
+        )
+        self.cfg_hash = hashlib.sha256(cfg.encode("utf-8")).hexdigest()
+        self.metadata = {
+            "schema_version": 4,
+            "recording_status": "completed",
+            "dropped_frames": 1,
+            "dropped_motor_samples": 2,
+            "dropped_registration_events": 0,
+            "dropped_turn_diagnostics": 0,
+            "dropped_map_resets": 0,
+            "writer_error": None,
+            "active_config": {"name": "preset_near_docking_40m.cfg", "sha256": self.cfg_hash, "content": cfg},
+            "registration": {"enabled": True, "direction": 1, "zero_deg": 0.0,
+                             "mounting_yaw_deg": 0.0, "mounting_roll_deg": 0.0},
+        }
+        (self.capture / "metadata.json").write_text(json.dumps(self.metadata), encoding="utf-8")
+
+        packet_header = struct.Struct("<8sIIIIIIII")
+        raw = bytearray()
+        records = []
+        frame_specs = [
+            (0, 100, True, False),
+            (1, 101, True, False),
+            (2, 104, True, False),   # 2 missing frames (102, 103)
+            (3, 105, False, False),  # missing TLV2
+            (4, 106, True, True),    # malformed TLV
+            (5, 2, True, False),     # counter reset
+        ]
+        for rec_idx, fnum, has_tlv2, malformed in frame_specs:
+            vals = [3200] * 32
+            vals[0] = 6200   # DC leakage must be ignored by peak search
+            vals[3] = 5400   # Primary local peak
+            vals[15] = 4500  # Secondary local peak
+            payload = struct.pack("<II", 2, len(vals) * 2) + struct.pack(f"<{len(vals)}H", *vals) if has_tlv2 else b""
+            kinds = [2] if has_tlv2 else []
+            if malformed:
+                payload += struct.pack("<II", 6, 100)
+                kinds.append(6)
+            offset = len(raw)
+            length = packet_header.size + len(payload)
+            raw += packet_header.pack(b"\x02\x01\x04\x03\x06\x05\x08\x07", 1, length, 0, fnum, 0, 0, len(kinds), 0)
+            raw += payload
+            records.append({
+                "record_index": rec_idx,
+                "frame_num": fnum,
+                "host_time_s": 1000.0 + rec_idx * 0.02,
+                "host_monotonic_s": 50.0 + rec_idx * 0.02,
+                "point_count": 2 if rec_idx in (0, 2) else 0,
+                "side_info_count": 2 if rec_idx in (0, 2) else 0,
+                "tlv_types": kinds,
+                "raw_offset": offset,
+                "raw_length": length,
+            })
+        (self.capture / "frames.tlv").write_bytes(raw)
+        (self.capture / "frames.jsonl").write_text(
+            "".join(json.dumps(r) + "\n" for r in records), encoding="utf-8"
+        )
+        points_csv = "\n".join([
+            "record_index,host_time_s,frame_num,point_index,x_m,y_m,z_m,v_mps,snr_db,noise_db",
+            "0,1000.000000,100,0,0.0,4.8,0.0,0.1,16.0,5.0",
+            "0,1000.000000,100,1,0.0,24.4,0.0,0.2,11.0,5.0",
+            "2,1000.040000,104,0,0.0,4.9,0.0,0.0,18.0,4.5",
+            "2,1000.040000,104,1,0.0,24.5,0.0,0.3,12.0,4.5",
+        ]) + "\n"
+        (self.capture / "points.csv").write_text(points_csv, encoding="utf-8")
+        (self.capture / "motor_samples.jsonl").write_text(
+            "".join(json.dumps({"angle_deg": a, "query_completed_monotonic_s": 50.0 + i * 0.02}) + "\n"
+                    for i, a in enumerate([355.0, 359.0, 2.0, 5.0])),
+            encoding="utf-8",
+        )
+        reg_rows = [
+            {"frame_num": 100, "host_monotonic_s": 50.00, "yaw_deg": 355.0, "status": "registered"},
+            {"frame_num": 101, "host_monotonic_s": 50.02, "yaw_deg": 359.0, "status": "registered"},
+            {"frame_num": 104, "host_monotonic_s": 50.04, "yaw_deg": 5.0, "status": "registered"},
+            {"frame_num": 105, "host_monotonic_s": 50.06, "yaw_deg": None, "status": "unbracketed"},
+        ]
+        (self.capture / "live_registration.jsonl").write_text(
+            "".join(json.dumps(r) + "\n" for r in reg_rows), encoding="utf-8"
+        )
+        (self.capture / "turn_diagnostics.jsonl").write_text(
+            json.dumps({"turn_index": 0, "complete": True}) + "\n", encoding="utf-8"
+        )
+
+    def test_get_analysis_summarizes_tlv2_peaks_points_continuity_and_registration(self):
+        analysis = self.catalog.get_analysis(self.capture.name)
+        summary = analysis["summary"]
+
+        self.assertTrue(summary["active_config"]["cfg_sha256_verified"])
+        self.assertEqual(summary["dropped_queues"], {
+            "frames": 1, "motor_samples": 2, "registration_events": 0,
+            "turn_diagnostics": 0, "map_resets": 0,
+        })
+        self.assertEqual(summary["frame_continuity"], {
+            "raw_missing_frames": 2, "frame_gap_count": 1, "frame_resets": 1,
+        })
+
+        tlv2 = summary["tlv2_profile"]
+        self.assertTrue(tlv2["raw_available"])
+        self.assertEqual(tlv2["valid_frames"], 4)
+        self.assertEqual(tlv2["tlv2_missing_frames"], 1)
+        self.assertEqual(tlv2["malformed_packets"], 1)
+        self.assertEqual(tlv2["bin_count"], 32)
+        self.assertGreater(tlv2["bin_size_m"], 0)
+        self.assertAlmostEqual(tlv2["max_range_m"], 31 * tlv2["bin_size_m"], places=6)
+        self.assertAlmostEqual(tlv2["noise_floor_q9"], 3200.0)
+        self.assertEqual(tlv2["peak_bin"]["median"], 3.0)
+        self.assertAlmostEqual(tlv2["peak_q9"]["median"], 5400.0)
+        self.assertGreater(tlv2["peak_relative_db"]["mean"], 20.0)
+        self.assertEqual(tlv2["dominant_peak"]["bin"], 3)
+        self.assertEqual(tlv2["dominant_peak"]["frame_count"], 4)
+        top_bins = [item["bin"] for item in tlv2["top_local_peaks"]]
+        self.assertIn(3, top_bins)
+        self.assertIn(15, top_bins)
+        self.assertNotIn(0, top_bins)
+
+        buckets = summary["point_range_buckets"]
+        self.assertEqual(len(buckets), 2)
+        self.assertEqual(sum(b["point_count"] for b in buckets), 4)
+
+        reg = summary["registration"]
+        self.assertTrue(reg["enabled"])
+        self.assertEqual(reg["motor_sample_count"], 4)
+        self.assertEqual(reg["event_count"], 4)
+        self.assertEqual(reg["registered_count"], 3)
+        self.assertEqual(reg["rejected_count"], 1)
+        self.assertAlmostEqual(reg["yaw_span_deg"], 10.0, places=3)
+        self.assertEqual(reg["complete_turn_count"], 1)
+
+        self.assertEqual(analysis["trend"][0]["tlv2_peak_bin"], 3)
+        self.assertEqual(analysis["trend"][0]["tlv2_peak_q9"], 5400)
+        self.assertIsNone(analysis["trend"][3]["tlv2_peak_bin"])
+
+        self.metadata["active_config"]["sha256"] = "0" * 64
+        (self.capture / "metadata.json").write_text(json.dumps(self.metadata), encoding="utf-8")
+        unverified = self.catalog.get_analysis(self.capture.name)
+        self.assertFalse(unverified["summary"]["active_config"]["cfg_sha256_verified"])
+        self.assertIsNone(unverified["summary"]["tlv2_profile"]["bin_size_m"])
 
 
 if __name__ == "__main__":

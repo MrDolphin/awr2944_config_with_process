@@ -25,7 +25,7 @@ from radar_config_github import GitHubConfigUploader
 from radar_control import RadarConfigManager
 from radar_health import RadarHealthMonitor
 from radar_replay import CaptureAccessError, CaptureCatalog
-from radar_runtime import PointCloudRecorder
+from radar_runtime import PointCloudRecorder, validate_range_quick_check
 from encoder_gpio import open_encoder_sweep_session
 from encoder_scan import EncoderSweepPlan
 from radar_camera_sync import match_camera_frame
@@ -936,7 +936,8 @@ def _recording_registration_snapshot(request, current, motor_active):
     return snapshot
 
 
-def start_pointcloud_recording(registration=None):
+def start_pointcloud_recording(registration=None, *, quick_check=None):
+    validate_range_quick_check(quick_check)
     snapshot = _recording_registration_snapshot(
         registration, gimbal_scan["config"], bool(gimbal_scan["enabled"])
     )
@@ -955,7 +956,8 @@ def start_pointcloud_recording(registration=None):
     if snapshot["enabled"] and assembler is not None:
         snapshot.update(assembler.clock_metadata(),
                         experimental_frame_period_ms=assembler.experimental_frame_period_ms)
-    out_path = pointcloud_recorder.start(runtime_state["active_config"], registration=snapshot)
+    out_path = pointcloud_recorder.start(runtime_state["active_config"], registration=snapshot,
+                                         quick_check=quick_check)
     _sync_recording_status()
     logger.info(f"📝 点云记录已开启: {out_path}")
     return out_path
@@ -964,7 +966,7 @@ def stop_pointcloud_recording():
     status = pointcloud_recorder.stop()
     _sync_recording_status()
     logger.info(f"🛑 点云记录已关闭: {status['path']} rows={status['rows']}")
-    return status["path"], status["rows"]
+    return status
 
 def record_pointcloud_frame(frame, raw_packet=None):
     pointcloud_recorder.record_frame(frame, raw_packet)
@@ -1140,6 +1142,14 @@ def validate_radar_ports_not_motor(args):
             raise ValueError(f"--{name} points to a QD4310 USB motor")
 
 
+def stable_xds110_port(port):
+    """Keep the detected XDS110 interface if Linux reassigns its ACM number."""
+    if not port.startswith("/dev/ttyACM"):
+        return port
+    aliases = Path("/dev/serial/by-id").glob("usb-Texas_Instruments_XDS110*-if*")
+    return next((str(alias) for alias in sorted(aliases) if os.path.realpath(alias) == port), port)
+
+
 def auto_detect_ports(qd4310_port=""):
     ports = list_radar_acm_ports(qd4310_port)
     cfg_port = None
@@ -1179,7 +1189,7 @@ def auto_detect_ports(qd4310_port=""):
             
     return cfg_port, data_port
 global_cold_boot = True
-CLI_ERROR = re.compile(r"\berror\b", re.IGNORECASE)
+CLI_ERROR = re.compile(r"\b(?:error|exception|assert(?:ion)?)\b", re.IGNORECASE)
 
 
 def evaluate_cli_command_response(
@@ -1188,6 +1198,10 @@ def evaluate_cli_command_response(
     """Return the rejection reason for one CFG command, if any."""
     if CLI_ERROR.search(full_response):
         return f"雷达拒绝指令 {line}：{' '.join(full_response.split())}"
+    if line.split(maxsplit=1)[:1] == ["sensorStart"] and (
+        "mmwDemo:" not in full_response and not any(row.strip() == "Done" for row in full_response.splitlines())
+    ):
+        return f"雷达未确认 sensorStart：{' '.join(full_response.split()) or '无回执'}"
     if silence_streak >= max_silence_streak:
         return f"雷达连续 {silence_streak} 条指令无响应，最后一条：{line}"
     return None
@@ -1423,10 +1437,12 @@ def _publish_radar_frame(frame, raw_packet=None):
     """Send a decoded frame through the live view and both recording paths."""
     global latest_radar_frame
     profile = frame["range_profile"]
+    active_config = runtime_state["active_config"]
+    frame["range_profile_config_sha256"] = active_config.get("sha256")
     if profile and frame.get("range_profile_bin_size_m") is None:
         # The existing bounded cache keys on CFG content and the number of FFT bins.
         frame["range_profile_bin_size_m"] = range_profile_bin_size_m(
-            runtime_state["active_config"].get("content"), len(profile)
+            active_config.get("content"), len(profile)
         )
     else:
         frame.setdefault("range_profile_bin_size_m", None)
@@ -1767,8 +1783,9 @@ async def handle_client(websocket):
                         action = cmd.get("action")
                         if action == "start":
                             try:
-                                path = start_pointcloud_recording(cmd.get("registration"))
-                            except ValueError as exc:
+                                path = start_pointcloud_recording(cmd.get("registration"),
+                                                                 quick_check=cmd.get("quick_check"))
+                            except (ValueError, OSError) as exc:
                                 status = get_recording_status()
                                 status.update({
                                     "type": "pointcloud_record_status", "recording": status["enabled"],
@@ -1777,20 +1794,28 @@ async def handle_client(websocket):
                                 await websocket.send(json.dumps(status))
                                 continue
                             status = get_recording_status()
-                            status.update({"type": "pointcloud_record_status", "recording": True, "path": path})
+                            capture_id = status.get("capture_id") or (Path(path).name if path else "")
+                            status.update({
+                                "type": "pointcloud_record_status", "recording": True,
+                                "path": path, "capture_id": capture_id,
+                            })
                             await websocket.send(json.dumps(status))
                         elif action == "stop":
-                            path, rows = stop_pointcloud_recording()
-                            status = get_recording_status()
+                            status = stop_pointcloud_recording()
+                            capture_id = status.get("capture_id") or (
+                                Path(status["path"]).name if status.get("path") else ""
+                            )
                             status.update({
                                 "type": "pointcloud_record_status", "recording": False,
-                                "path": path, "rows": rows
+                                "enabled": False, "capture_id": capture_id,
                             })
                             await websocket.send(json.dumps(status))
                         elif action == "status":
                             status = get_recording_status()
                             status["type"] = "pointcloud_record_status"
                             status["recording"] = status["enabled"]
+                            if not status.get("capture_id") and status.get("path"):
+                                status["capture_id"] = Path(status["path"]).name
                             await websocket.send(json.dumps(status))
                     elif ctype == "radar_camera_record":
                         action = cmd.get("action")
@@ -1843,10 +1868,13 @@ async def handle_client(websocket):
                                     "has_more": len(frames) == min(200, max(1, int(limit)))
                                 }))
                             elif action == "analysis":
+                                analysis = await asyncio.to_thread(
+                                    capture_catalog.get_analysis, cmd.get("capture_id")
+                                )
                                 await websocket.send(json.dumps({
                                     "type": "replay_analysis",
                                     "capture_id": cmd.get("capture_id"),
-                                    "analysis": capture_catalog.get_analysis(cmd.get("capture_id")),
+                                    "analysis": analysis,
                                 }))
                             else:
                                 await websocket.send(json.dumps({"type": "command_error", "message": "unknown replay action"}))
@@ -2055,9 +2083,11 @@ def _prepare_serial_radar_ports(args):
     if args.data_port and os.path.exists(args.data_port): real_data_port = args.data_port
     elif d_data: real_data_port = d_data
     else:
-        rem_ports = [p for p in sys_ports if p != real_cfg_port]
+        rem_ports = [p for p in sys_ports if os.path.realpath(p) != os.path.realpath(real_cfg_port)]
         real_data_port = rem_ports[0] if rem_ports else ('' if args.qd4310_port else '/dev/ttyACM1')
 
+    real_cfg_port = stable_xds110_port(real_cfg_port)
+    real_data_port = stable_xds110_port(real_data_port)
     logger.info(f"📍 最终映射确定: Config={real_cfg_port}, Data={real_data_port}")
     # WebSocket 配置下发必须使用自动探测后的真实端口，而不是空的启动参数。
     args.cfg_port = real_cfg_port

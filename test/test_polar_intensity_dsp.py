@@ -198,3 +198,26 @@ class PolarIntensityDspTests(unittest.TestCase):
         self.assertTrue(result.detections[500, 10])
         self.assertEqual(np.count_nonzero(result.detections), 1)
         self.assertLess(elapsed, 3.0, f'1024 × 512 CFAR took {elapsed:.3f} s')
+
+    def test_stc_compensation_suppresses_near_and_lifts_far_with_cap(self):
+        ranges = np.array([0.0, 4.0, 20.0, 60.0, 1000.0])
+        grid = np.array([[50.0, 50.0, 50.0, 50.0, 50.0],
+                         [np.nan, 40.0, 40.0, np.nan, 40.0]])
+        unchanged = dsp.apply_stc_compensation_db(grid, ranges, slope_db_per_decade=0.0)
+        self.assert_arrays_close(unchanged, grid)
+
+        adjusted = dsp.apply_stc_compensation_db(
+            grid, ranges, slope_db_per_decade=18.0, ref_range_m=20.0, max_adjust_db=24.0
+        )
+        self.assertAlmostEqual(adjusted[0, 0], 26.0)
+        self.assertAlmostEqual(adjusted[0, 1], 50.0 + 18.0 * np.log10(4.0 / 20.0))
+        self.assertAlmostEqual(adjusted[0, 2], 50.0)
+        self.assertAlmostEqual(adjusted[0, 3], 50.0 + 18.0 * np.log10(60.0 / 20.0))
+        self.assertAlmostEqual(adjusted[0, 4], 74.0)
+        self.assertTrue(np.isnan(adjusted[1, 0]))
+        self.assertTrue(np.isnan(adjusted[1, 3]))
+        self.assertAlmostEqual(adjusted[1, 1], 40.0 + 18.0 * np.log10(4.0 / 20.0))
+
+        for kwargs in ({'slope_db_per_decade': -1.0}, {'ref_range_m': 0.0}, {'max_adjust_db': -1.0}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                dsp.apply_stc_compensation_db(grid, ranges, **kwargs)

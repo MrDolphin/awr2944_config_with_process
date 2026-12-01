@@ -7,6 +7,7 @@ import tempfile
 import threading
 import types
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from tools.camera.camera_capture import CameraFrame
@@ -43,6 +44,71 @@ class FakeCliSerial:
 
 
 class RadarConfigSerialTests(unittest.IsolatedAsyncioTestCase):
+    async def test_capture_quick_check_in_stop_reply_and_replay_analysis(self):
+        server = importlib.import_module("radar_server")
+        received = asyncio.get_running_loop().create_future()
+        messages = []
+        profile = {
+            "frame_num": 9, "points": [], "range_profile": [500, 1, 20, 3, 12, 2, 0, 0],
+            "host_monotonic_s": 1.0, "host_time_s": 10.0,
+        }
+        config = {"name": "fixture.cfg", "sha256": "fixture", "content":
+                  "profileCfg 0 77 186 7 57.14 0 0 4 1 8 13349 0 0 158\n"}
+        expected_range = 2 * server.range_profile_bin_size_m(config["content"], 8)
+
+        class FakeWebSocket:
+            async def __aiter__(self):
+                yield json.dumps({"type": "pointcloud_record", "action": "start", "quick_check": {
+                    "truth_m": expected_range, "search_half_width_m": expected_range * 0.2,
+                }})
+                server._publish_radar_frame(profile)
+                yield json.dumps({"type": "pointcloud_record", "action": "stop"})
+                yield json.dumps({"type": "replay", "action": "analysis",
+                                  "capture_id": messages[1]["capture_id"]})
+
+            async def send(self, message):
+                reply = json.loads(message)
+                if reply.get("type") in ("pointcloud_record_status", "replay_analysis"):
+                    messages.append(reply)
+                    if reply["type"] == "replay_analysis":
+                        received.set_result(reply)
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(server, "pointcloud_recorder", server.PointCloudRecorder(directory)),
+            patch.object(server, "capture_catalog", server.CaptureCatalog(directory)),
+            patch.object(server, "latest_radar_frame", {"frame_num": -1}),
+            patch.object(server, "radar_health", server.RadarHealthMonitor()),
+            patch.dict(server.runtime_state, {"active_config": config}),
+            patch.object(server, "add_live_radar_frame"),
+            patch.object(server, "record_radar_camera_frame"),
+            patch.object(server.logger, "disabled", True),
+        ):
+            task = asyncio.create_task(server.handle_client(FakeWebSocket()))
+            try:
+                analysis = await asyncio.wait_for(received, 2)
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                if server.pointcloud_recorder.status()["enabled"]:
+                    server.pointcloud_recorder.stop()
+        started, stopped, _ = messages
+        self.assertTrue(started["recording"])
+        self.assertFalse(stopped["recording"])
+        self.assertEqual(started["capture_id"], stopped["capture_id"])
+        self.assertEqual(stopped["capture_id"], Path(stopped["path"]).name)
+        self.assertEqual(stopped["frames"], 1)
+        self.assertEqual(stopped["dropped_frames"], 0)
+        self.assertIsNone(stopped["writer_error"])
+        self.assertEqual(stopped["quick_check"]["last_peak_frame_num"], 9)
+        self.assertEqual(stopped["quick_check"]["mean_error_m"], 0)
+        self.assertEqual(analysis["analysis"]["summary"]["quick_check"], stopped["quick_check"])
+        self.assertIn("tlv2_profile", analysis["analysis"]["summary"])
+        self.assertIn("point_range_buckets", analysis["analysis"]["summary"])
+        self.assertIn("frame_continuity", analysis["analysis"]["summary"])
+        self.assertIn("registration", analysis["analysis"]["summary"])
+        self.assertIn("dropped_queues", analysis["analysis"]["summary"])
+
     async def test_websocket_stream_requests_compact_intensity_delta(self):
         server = importlib.import_module("radar_server")
         sent = asyncio.get_running_loop().create_future()
@@ -183,6 +249,20 @@ class RadarConfigSerialTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("连续 5 条指令无响应", response["message"])
         self.assertIs(active, original)
 
+    async def test_sensor_start_requires_confirmation_and_rejects_firmware_exception(self):
+        for start_reply, reason in ((b"sensorStart Exception: ./mss/mmw_cli.c, line 295.\r\n", "Exception"),
+                                    (b"sensorStart\r\n", "确认"), (b"", "确认")):
+            with self.subTest(start_reply=start_reply):
+                response, active, original, writes = await self.apply_config(
+                    ["flushCfg", "sensorStart"], {
+                        b"flushCfg\r": b"Done\r\nmmwDemo:/>", b"sensorStart\r": start_reply,
+                    },
+                )
+                self.assertEqual(writes, [b"flushCfg\r", b"sensorStart\r"])
+                self.assertFalse(response["success"])
+                self.assertIn(reason, response["message"])
+                self.assertIs(active, original)
+
     async def test_cfg_partial_reply_resets_silence_and_normal_replies_succeed(self):
         commands = [f"cmd{i}" for i in range(1, 11)]
         response, active, _, writes = await self.apply_config(
@@ -195,6 +275,27 @@ class RadarConfigSerialTests(unittest.IsolatedAsyncioTestCase):
 
 
 class RadarSerialIntegrationTests(unittest.TestCase):
+    def test_auto_detected_xds_link_follows_the_same_interface_after_reenumeration(self):
+        server = importlib.import_module("radar_server")
+        cli_link = Path("/dev/serial/by-id/usb-Texas_Instruments_XDS110_fixture-if00")
+        data_link = Path("/dev/serial/by-id/usb-Texas_Instruments_XDS110_fixture-if03")
+        ports = {cli_link: "/dev/ttyACM0", data_link: "/dev/ttyACM3"}
+        args = types.SimpleNamespace(cfg_port="", data_port="", qd4310_port="", baud=3125000)
+        with (
+            patch.object(server, "auto_detect_ports", return_value=("/dev/ttyACM0", "/dev/ttyACM3")),
+            patch.object(server, "list_radar_acm_ports", return_value=list(ports.values())),
+            patch.object(server, "list_qdrive_ports", return_value=[]),
+            patch.object(server.Path, "glob", return_value=[cli_link, data_link]),
+            patch.object(server.os.path, "realpath", side_effect=lambda path: ports.get(path, path)),
+            patch.object(server.os.path, "exists", return_value=True),
+            patch.object(server.serial, "Serial") as serial_open,
+            patch.dict(server.runtime_state),
+        ):
+            server._prepare_serial_radar_ports(args)
+            self.assertEqual((args.cfg_port, args.data_port), (str(cli_link), str(data_link)))
+            self.assertEqual(serial_open.call_args.args[0], str(data_link))
+            self.assertEqual(server.runtime_state["data_port"], str(data_link))
+
     def test_live_heading_entry_is_opt_in_and_records_deferred_registration(self):
         server = importlib.import_module("radar_server")
         defaults = server.gimbal_scan["config"]

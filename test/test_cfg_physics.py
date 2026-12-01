@@ -113,11 +113,11 @@ class CfgPhysicsTests(unittest.TestCase):
 
     def test_presets_have_the_requested_waveforms_and_no_guardrail_conflicts(self):
         presets = (
-            ("near_docking_40m", "77 15 6 52 0 0 50 1 1024 25000 0 0 158", 40, 21.44, 14),
-            ("mid_fine_100m", "76 10 6 49 0 0 18 1 1024 25000 1 1 168", 100, 18.88, 15),
-            ("far_avoidance_250m", "76 10 6 49 0 0 7.5 1 1024 25000 1 1 172", 250, 18.88, 15),
+            ("near_docking_40m", "77 15 6 52 0 0 50 1 1024 25000 0 0 158", 40, 20, 10.72, 14),
+            ("mid_fine_100m", "76 10 6 49 0 0 18 1 1024 25000 1 1 168", 100, 20, 9.44, 15),
+            ("far_avoidance_250m", "76 10 6 49 0 0 7.5 1 1024 25000 1 1 172", 250, 10, 18.88, 15),
         )
-        for name, profile, distance, duty, vmax in presets:
+        for name, profile, distance, period_ms, duty, vmax in presets:
             with self.subTest(preset=name):
                 raw = (CONFIG_DIR / f"preset_{name}.cfg").read_bytes()
                 self.assertNotIn(b"\r", raw)
@@ -129,7 +129,7 @@ class CfgPhysicsTests(unittest.TestCase):
                     "adcCfg 2 0",
                     f"profileCfg 0 {profile}",
                     "chirpCfg 0 0 0 0 0 0 0 1",
-                    "frameCfg 0 0 32 0 1024 10 1 0",
+                    f"frameCfg 0 0 32 0 1024 {period_ms} 1 0",
                     "guiMonitor -1 1 1 0 0 0 1",
                     "antGeometryCfg 1 0 1 1 1 2 1 3 0 2 0 3 0 4 0 5 1 4 1 5 1 6 1 7 1 8 1 9 1 10 1 11 0.5 0.8",
                     "clutterRemoval -1 0",
@@ -142,5 +142,5 @@ class CfgPhysicsTests(unittest.TestCase):
                 self.assertEqual(result["blocking_issues"], [])
                 self.assertEqual(result["profile_bins"], 512)
                 self.assertAlmostEqual(result["duty_cycle_pct"], duty)
-                self.assertAlmostEqual(result["estimated_uart_pct"], 56.32)
+                self.assertAlmostEqual(result["estimated_uart_pct"], 28.16 if period_ms == 20 else 56.32)
                 self.assertLessEqual(result["adc_end_us"], float(profile.split()[3]))
